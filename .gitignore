@@ -1,0 +1,6 @@
+.DS_Store
+
+# Runtime state contains instance passwords and SSH host keys.
+/tct
+/dist/
+.tct/
