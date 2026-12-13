@@ -57,14 +57,14 @@ func (command *commandContext) shell() (any, error) {
 		return nil, err
 	}
 	defer terminal.Close()
-	instance, _, err := command.ensureInstanceForRemote(12 * time.Minute)
+	instance, _, err := command.ensureInstanceForRemote(command.waitTimeout())
 	if err != nil {
 		return nil, err
 	}
 	if instance.Password == "" {
 		return nil, fail("INSTANCE_PASSWORD_MISSING", "状态文件缺少实例 SSH 密码。")
 	}
-	ctx, cancel := stdcontext.WithCancel(stdcontext.Background())
+	ctx, cancel := stdcontext.WithCancel(command.baseContext())
 	defer cancel()
 	client, err := proxy.NewSSHClient(ctx, proxy.SSHOptions{
 		Host:             instance.IP,
@@ -178,14 +178,14 @@ func (terminal *rawTerminal) Close() {
 
 func (command *commandContext) exec(remoteCommand string) (any, error) {
 	started := time.Now()
-	instance, _, err := command.ensureInstanceForRemote(12 * time.Minute)
+	instance, _, err := command.ensureInstanceForRemote(command.waitTimeout())
 	if err != nil {
 		return nil, err
 	}
 	if instance.Password == "" {
 		return nil, fail("INSTANCE_PASSWORD_MISSING", "状态文件缺少实例 SSH 密码。")
 	}
-	ctx, cancel := stdcontext.WithCancel(stdcontext.Background())
+	ctx, cancel := stdcontext.WithCancel(command.baseContext())
 	defer cancel()
 	client, err := proxy.NewSSHClient(ctx, proxy.SSHOptions{
 		Host:             instance.IP,
@@ -206,9 +206,31 @@ func (command *commandContext) exec(remoteCommand string) (any, error) {
 	}
 	defer session.Close()
 	var stdout, stderr strings.Builder
-	session.Stdout = &stdout
-	session.Stderr = &stderr
-	runErr := session.Run(remoteCommand)
+	if command.Options.Stream {
+		session.Stdout = command.Stdout
+		session.Stderr = command.Stderr
+	} else {
+		session.Stdout = &stdout
+		session.Stderr = &stderr
+	}
+	var runErr error
+	if command.Options.ExecTimeout > 0 {
+		done := make(chan error, 1)
+		go func() {
+			done <- session.Run(remoteCommand)
+		}()
+		timer := time.NewTimer(command.Options.ExecTimeout)
+		defer timer.Stop()
+		select {
+		case runErr = <-done:
+		case <-timer.C:
+			_ = session.Signal(ssh.SIGKILL)
+			_ = session.Close()
+			return nil, fail("REMOTE_COMMAND_TIMEOUT", "远程命令超过 %s。", command.Options.ExecTimeout)
+		}
+	} else {
+		runErr = session.Run(remoteCommand)
+	}
 	exitCode := 0
 	signalName := ""
 	if runErr != nil {
@@ -230,6 +252,10 @@ func (command *commandContext) exec(remoteCommand string) (any, error) {
 		SSHUser:     instance.User,
 		Command:     remoteCommand,
 		DurationSec: int64(time.Since(started).Seconds()),
+	}
+	if command.Options.Stream {
+		result.Stdout = ""
+		result.Stderr = ""
 	}
 	if err := remoteExitError(result); err != nil {
 		return nil, err

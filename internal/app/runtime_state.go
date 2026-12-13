@@ -28,22 +28,14 @@ type proxyState struct {
 }
 
 func loadProxyState(path string) (proxyState, error) {
-	content, err := os.ReadFile(path)
-	if errors.Is(err, fs.ErrNotExist) {
-		return proxyState{State: "stopped"}, nil
-	}
-	if err != nil {
-		return proxyState{}, fail("RUNTIME_STATE_INVALID", "无法读取代理状态文件 %s：%v", path, err)
-	}
-	info, statErr := os.Stat(path)
-	if statErr != nil || !info.Mode().IsRegular() {
-		return proxyState{}, fail("RUNTIME_STATE_INVALID", "代理状态路径不是普通文件：%s", path)
-	}
 	var state proxyState
-	if err := json.Unmarshal(content, &state); err != nil {
-		return proxyState{}, fail("RUNTIME_STATE_INVALID", "代理状态文件不是有效 JSON：%s", path)
+	found, err := proxyFile.read(path, &state)
+	if err != nil {
+		return proxyState{}, err
 	}
-	if state.State == "" {
+	if !found {
+		state.State = "stopped"
+	} else if state.State == "" {
 		return proxyState{}, fail("RUNTIME_STATE_INVALID", "代理状态文件缺少 state 字段：%s", path)
 	}
 	return state, nil
@@ -53,24 +45,25 @@ func saveProxyState(path string, state proxyState) error {
 	return writePrivateJSON(path, state)
 }
 
+func proxyReadError(path string, err error) error {
+	return fail("RUNTIME_STATE_INVALID", "无法读取代理状态文件 %s：%v", path, err)
+}
+
 func saveRunningProxyState(path string, state proxyState) error {
-	_, err := os.Stat(path)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return err
+	if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
+		return saveProxyState(path, state)
+	} else if err != nil {
+		return proxyReadError(path, err)
 	}
-	if err == nil {
-		var existing proxyState
-		content, readErr := os.ReadFile(path)
-		if readErr != nil {
-			return readErr
-		}
-		if json.Unmarshal(content, &existing) == nil {
-			if existing.State == "stopped" && state.State == "running" {
-				return nil
-			}
-			if existing.RunID != "" && existing.RunID != state.RunID {
-				return nil
-			}
+	content, err := os.ReadFile(path)
+	if err != nil {
+		return proxyReadError(path, err)
+	}
+	var existing proxyState
+	if json.Unmarshal(content, &existing) == nil {
+		if existing.State == "stopped" && state.State == "running" ||
+			existing.RunID != "" && existing.RunID != state.RunID {
+			return nil
 		}
 	}
 	return saveProxyState(path, state)
@@ -78,27 +71,19 @@ func saveRunningProxyState(path string, state proxyState) error {
 
 func inspectProxy(path string) (proxyState, error) {
 	state, err := loadProxyState(path)
-	if err != nil {
-		return proxyState{}, err
+	if err != nil || state.State != "running" {
+		return state, err
 	}
-	if state.State != "running" {
-		return state, nil
+	if state.PID > 0 && state.RunID != "" {
+		ok, err := verifyProxyProcess(state.PID, state.RunID)
+		if err != nil {
+			return proxyState{}, err
+		}
+		if ok {
+			return state, nil
+		}
 	}
-	if state.PID <= 0 || state.RunID == "" {
-		state.State = "stale"
-		state.RecordedPID = state.PID
-		state.PID = 0
-		return state, nil
-	}
-	ok, err := verifyProxyProcess(state.PID, state.RunID)
-	if err != nil {
-		return proxyState{}, err
-	}
-	if !ok {
-		state.State = "stale"
-		state.RecordedPID = state.PID
-		state.PID = 0
-	}
+	state.State, state.RecordedPID, state.PID = "stale", state.PID, 0
 	return state, nil
 }
 

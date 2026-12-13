@@ -69,8 +69,8 @@ func TestUpRejectsInstanceNameOver64BytesBeforeCloudAccess(t *testing.T) {
 		"--name", strings.Repeat("a", 49),
 		"--state-dir", t.TempDir(),
 	}, &stdout, &stderr)
-	if exitCode != 1 {
-		t.Fatalf("退出码 = %d，期望 1；stdout = %s，stderr = %s", exitCode, stdout.String(), stderr.String())
+	if exitCode != 2 {
+		t.Fatalf("退出码 = %d，期望 2；stdout = %s，stderr = %s", exitCode, stdout.String(), stderr.String())
 	}
 	payload := decodePayload(t, stdout.Bytes())
 	if payload.OK || payload.Error == nil || payload.Error.Code != "INSTANCE_NAME_TOO_LONG" {
@@ -96,6 +96,8 @@ func TestExecKeepsRemoteHelpAndFlags(t *testing.T) {
 		want string
 	}{
 		{[]string{"exec", "--", "ls", "-h"}, "'ls' '-h'"},
+		{[]string{"exec", "--", "ls", "--help"}, "'ls' '--help'"},
+		{[]string{"exec", "--", "ls", "--version"}, "'ls' '--version'"},
 		{[]string{"exec", "--text", "--", "systemctl", "--failed"}, "'systemctl' '--failed'"},
 	}
 	for _, test := range tests {
@@ -109,6 +111,36 @@ func TestExecKeepsRemoteHelpAndFlags(t *testing.T) {
 		if options.RemoteCommand != test.want {
 			t.Fatalf("%v: 远程命令 = %q，期望 %q", test.args, options.RemoteCommand, test.want)
 		}
+	}
+}
+
+func TestCommandVersionFlag(t *testing.T) {
+	for _, args := range [][]string{
+		{"up", "--version"},
+		{"completion", "--version"},
+		{"mcp", "--version"},
+	} {
+		var stdout, stderr bytes.Buffer
+		exitCode := Run(args, &stdout, &stderr)
+		if exitCode != 0 {
+			t.Fatalf("tct %s 退出码 = %d，stderr = %s", strings.Join(args, " "), exitCode, stderr.String())
+		}
+		if got := strings.TrimSpace(stdout.String()); got != "tct "+version {
+			t.Fatalf("tct %s 输出 = %q，期望 %q", strings.Join(args, " "), got, "tct "+version)
+		}
+	}
+}
+
+func TestExecSeparatorProtectsRemoteVersionFlag(t *testing.T) {
+	options, helpShown, err := parseCommand("exec", []string{"--", "true", "--version"}, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if helpShown {
+		t.Fatal("误显示本地帮助")
+	}
+	if options.RemoteCommand != "'true' '--version'" {
+		t.Fatalf("远程命令 = %q", options.RemoteCommand)
 	}
 }
 
