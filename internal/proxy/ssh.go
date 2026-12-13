@@ -214,11 +214,37 @@ func isSSHFailure(err error) bool {
 	if err == nil {
 		return false
 	}
-	text := strings.ToLower(err.Error())
-	return strings.Contains(text, "connection lost") ||
-		strings.Contains(text, "closed") ||
-		strings.Contains(text, "eof") ||
-		strings.Contains(text, "transport is closing")
+	var openErr *ssh.OpenChannelError
+	if errors.As(err, &openErr) {
+		return false
+	}
+	var exitErr *ssh.ExitError
+	if errors.As(err, &exitErr) {
+		return false
+	}
+	if errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, io.ErrClosedPipe) ||
+		errors.Is(err, net.ErrClosed) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr)
+}
+
+// probeSSHClient 发送 keepalive 请求，ctx 结束时立即返回 ctx.Err。
+func probeSSHClient(ctx context.Context, client *ssh.Client) error {
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := client.SendRequest("keepalive@openssh.com", true, nil)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (tunnel *SSHTunnel) currentClient() (*ssh.Client, error) {
@@ -247,20 +273,13 @@ func (tunnel *SSHTunnel) reconnect(ctx context.Context) error {
 		return errors.New("SSH 隧道已关闭")
 	}
 	if existing != nil {
-		probeDone := make(chan error, 1)
-		go func() {
-			_, _, err := existing.SendRequest("keepalive@openssh.com", true, nil)
-			probeDone <- err
-		}()
-		var err error
-		select {
-		case err = <-probeDone:
-		case <-time.After(SSHKeepaliveTimeout):
-			err = errors.New("SSH keepalive 超时")
-		case <-ctx.Done():
-			err = ctx.Err()
+		probeCtx, cancelProbe := context.WithTimeout(ctx, SSHKeepaliveTimeout)
+		probeErr := probeSSHClient(probeCtx, existing)
+		cancelProbe()
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
-		if err == nil {
+		if probeErr == nil {
 			tunnel.mu.Lock()
 			if tunnel.client == existing {
 				tunnel.failed = nil
@@ -270,7 +289,7 @@ func (tunnel *SSHTunnel) reconnect(ctx context.Context) error {
 		}
 		tunnel.mu.Lock()
 		if tunnel.client == existing {
-			tunnel.failed = errors.New("SSH keepalive 失败")
+			tunnel.failed = fmt.Errorf("SSH keepalive 失败：%w", probeErr)
 			tunnel.client = nil
 		}
 		tunnel.mu.Unlock()
@@ -327,6 +346,9 @@ func (tunnel *SSHTunnel) connect(ctx context.Context) (*ssh.Client, error) {
 	if err != nil {
 		return nil, fmt.Errorf("无法连接 SSH 服务 %s：%w", address, err)
 	}
+	if tunnel.options.ConnectTimeout > 0 {
+		_ = connection.SetDeadline(time.Now().Add(tunnel.options.ConnectTimeout))
+	}
 	handshakeDone := make(chan struct{})
 	go func() {
 		select {
@@ -336,6 +358,7 @@ func (tunnel *SSHTunnel) connect(ctx context.Context) (*ssh.Client, error) {
 		}
 	}()
 	clientConnection, channels, requests, err := ssh.NewClientConn(connection, address, configuration)
+	_ = connection.SetDeadline(time.Time{})
 	close(handshakeDone)
 	if err != nil {
 		_ = connection.Close()

@@ -7,11 +7,15 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode"
+
+	"golang.org/x/crypto/ssh"
 )
 
 const (
@@ -41,7 +45,7 @@ type ServeOptions struct {
 	OnDone     func(error)
 }
 
-func Serve(ctx context.Context, options ServeOptions) error {
+func Serve(ctx context.Context, options ServeOptions) (returnErr error) {
 	if options.Tunnel == nil {
 		return errors.New("SOCKS5 缺少远程连接工厂")
 	}
@@ -57,21 +61,11 @@ func Serve(ctx context.Context, options ServeOptions) error {
 	if err != nil {
 		return fmt.Errorf("无法监听 SOCKS5 地址 %s：%w", net.JoinHostPort(host, strconv.Itoa(options.ListenPort)), err)
 	}
-	defer listener.Close()
-	if options.OnReady != nil {
-		options.OnReady(listener.Addr())
-	}
+	return serveAccepted(ctx, listener, options)
+}
 
-	stop := make(chan struct{})
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = listener.Close()
-		case <-stop:
-		}
-	}()
-	defer close(stop)
-
+// serveAccepted 在已监听的 listener 上接受 SOCKS5 连接，退出时按固定顺序收尾。
+func serveAccepted(ctx context.Context, listener net.Listener, options ServeOptions) (returnErr error) {
 	var connections sync.Map
 	var active sync.WaitGroup
 	var connectionsMu sync.Mutex
@@ -99,25 +93,36 @@ func Serve(ctx context.Context, options ServeOptions) error {
 			return true
 		})
 	}
+	stop := make(chan struct{})
 	go func() {
 		select {
 		case <-ctx.Done():
+			_ = listener.Close()
 			closeConnections()
 		case <-stop:
 		}
 	}()
-	defer active.Wait()
+	// 收尾顺序固定为：停止监听、关闭所有连接、等待协程退出。
+	defer func() {
+		close(stop)
+		_ = listener.Close()
+		closeConnections()
+		active.Wait()
+		if ctx.Err() != nil {
+			returnErr = nil
+		}
+		if options.OnDone != nil {
+			options.OnDone(returnErr)
+		}
+	}()
+	if options.OnReady != nil {
+		options.OnReady(listener.Addr())
+	}
 	for {
 		connection, acceptErr := listener.Accept()
 		if acceptErr != nil {
 			if ctx.Err() != nil || errors.Is(acceptErr, net.ErrClosed) {
-				if options.OnDone != nil {
-					options.OnDone(nil)
-				}
 				return nil
-			}
-			if options.OnDone != nil {
-				options.OnDone(acceptErr)
 			}
 			return acceptErr
 		}
@@ -205,7 +210,7 @@ func HandleContext(parent context.Context, client net.Conn, tunnel TunnelFactory
 	tunnelConnection, err := tunnel(connectCtx, host, strconv.Itoa(port))
 	cancelConnect()
 	if err != nil || tunnelConnection == nil {
-		_ = writeReply(client, 5)
+		_ = writeReply(client, tunnelFailureReply(ctxErrorOr(err, parent)))
 		return fmt.Errorf("%w：%v", ErrTunnelUnavailable, err)
 	}
 	defer tunnelConnection.Close()
@@ -283,6 +288,65 @@ func writeReply(writer io.Writer, code byte) error {
 	response := []byte{5, code, 0, 1, 0, 0, 0, 0, 0, 0}
 	_, err := writer.Write(response)
 	return err
+}
+
+// ctxErrorOr 在 parent 已取消时优先返回取消原因，否则返回原始错误。
+func ctxErrorOr(err error, parent context.Context) error {
+	if parent != nil && parent.Err() != nil {
+		return parent.Err()
+	}
+	return err
+}
+
+// tunnelFailureReply 把隧道建立错误映射为 SOCKS5 REP 码。
+// 1 一般失败、3 网络不可达、4 主机不可达、5 连接被拒绝、6 TTL 过期。
+func tunnelFailureReply(err error) byte {
+	if err == nil {
+		return 1
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return 6
+	}
+	if errors.Is(err, context.Canceled) {
+		return 1
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return 4
+	}
+	var operationErr *net.OpError
+	if errors.As(err, &operationErr) {
+		if operationErr.Timeout() {
+			return 6
+		}
+		var syscallErr *os.SyscallError
+		if errors.As(operationErr.Err, &syscallErr) {
+			switch {
+			case errors.Is(syscallErr.Err, syscall.ECONNREFUSED):
+				return 5
+			case errors.Is(syscallErr.Err, syscall.ENETUNREACH):
+				return 3
+			case errors.Is(syscallErr.Err, syscall.EHOSTUNREACH):
+				return 4
+			}
+		}
+		return 4
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return 6
+	}
+	var openErr *ssh.OpenChannelError
+	if errors.As(err, &openErr) {
+		switch openErr.Reason {
+		case ssh.ConnectionFailed:
+			return 5
+		case ssh.UnknownChannelType, ssh.ResourceShortage:
+			return 1
+		}
+		return 4
+	}
+	return 1
 }
 
 func relay(client, remote net.Conn) error {

@@ -11,6 +11,14 @@ const (
 	SpotChargeType  = "SPOTPAID"
 )
 
+// ErrInstanceNotFound 表示腾讯云明确返回实例不存在。
+var ErrInstanceNotFound = errors.New("腾讯云实例不存在")
+
+// ErrInstanceUnconfirmed 表示腾讯云成功响应但没有返回目标实例的记录，实例状态无法确认。
+// 该错误与 ErrInstanceNotFound 分开：后者是云 API 明确报告实例不存在，
+// 前者只是这次查询没有结果，调用方必须保留本地状态并重新核对。
+var ErrInstanceUnconfirmed = errors.New("腾讯云实例状态无法确认")
+
 type Credentials struct {
 	SecretID  string
 	SecretKey string
@@ -31,9 +39,13 @@ type Candidate struct {
 }
 
 type RemoteInstance struct {
-	ID    string `json:"id"`
-	State string `json:"state"`
-	IP    string `json:"ip,omitempty"`
+	ID        string            `json:"id"`
+	State     string            `json:"state"`
+	IP        string            `json:"ip,omitempty"`
+	Name      string            `json:"name,omitempty"`
+	RunID     string            `json:"run_id,omitempty"`
+	Tags      map[string]string `json:"tags,omitempty"`
+	ManagedBy string            `json:"managed_by,omitempty"`
 }
 
 type CreateRequest struct {
@@ -57,6 +69,7 @@ type API interface {
 type ResourceAPI interface {
 	DescribeInstance(context.Context, string, string) (*RemoteInstance, error)
 	FindInstancesByRunID(context.Context, string, string) ([]RemoteInstance, error)
+	ListInstances(context.Context, string) ([]RemoteInstance, error)
 	CreateSecurityGroup(context.Context, string, string, string, int) (string, error)
 	DeleteSecurityGroup(context.Context, string, string) error
 	CreateInstance(context.Context, string, CreateRequest) (string, error)
@@ -65,14 +78,11 @@ type ResourceAPI interface {
 	WaitForTerminated(context.Context, string, string) error
 }
 
-type Client struct {
-	Credentials Credentials
-}
-
 type ScanOptions struct {
 	Zone         string
 	InstanceType string
 	ImageID      string
+	MaxHourly    float64
 }
 
 type QueryError struct {
@@ -103,11 +113,4 @@ func (err *ImageIncompatibleError) Error() string {
 func IsImageIncompatible(err error) bool {
 	var target *ImageIncompatibleError
 	return errors.As(err, &target)
-}
-
-func errorText(err error) string {
-	if err == nil {
-		return ""
-	}
-	return fmt.Sprint(err)
 }

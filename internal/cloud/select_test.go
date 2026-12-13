@@ -5,6 +5,8 @@ import (
 	"errors"
 	"reflect"
 	"testing"
+	"testing/synctest"
+	"time"
 )
 
 func TestRankOrdersCandidates(t *testing.T) {
@@ -126,4 +128,23 @@ func TestScanAllClassifiesImageIncompatibleErrors(t *testing.T) {
 	if result.Errors[1].Code != "IMAGE_INCOMPATIBLE" || !IsImageIncompatible(result.Errors[1].Err) {
 		t.Fatalf("ap-beijing 错误 = %#v", result.Errors[1])
 	}
+}
+
+func TestQueryRegionsPreservesInputOrderAcrossConcurrentQueries(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		regions := []string{"ap-guangzhou", "ap-beijing", "ap-shanghai"}
+		busy := errors.New("unavailable")
+		started := time.Now()
+		items, failures := QueryRegions(t.Context(), regions, func(_ context.Context, region string) ([]string, error) {
+			if region == "ap-beijing" {
+				return nil, busy
+			}
+			time.Sleep(time.Second)
+			return []string{region}, nil
+		})
+		if time.Since(started) != time.Second || !reflect.DeepEqual(items, [][]string{{regions[0]}, nil, {regions[2]}}) ||
+			!reflect.DeepEqual(failures, []error{nil, busy, nil}) {
+			t.Fatalf("elapsed=%s items=%v errors=%v", time.Since(started), items, failures)
+		}
+	})
 }

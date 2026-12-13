@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"sync"
 	"syscall"
@@ -34,6 +35,7 @@ type launchOptions struct {
 	BindAddress  string
 	AcceptNewKey bool
 	Paths        paths
+	Context      context.Context
 }
 
 func newRunID() (string, error) {
@@ -45,6 +47,9 @@ func newRunID() (string, error) {
 }
 
 func launchProxy(options launchOptions) (proxyState, error) {
+	if options.Context == nil {
+		options.Context = context.Background()
+	}
 	current, err := inspectProxy(options.Paths.ProxyStatus)
 	if err != nil {
 		return proxyState{}, err
@@ -113,7 +118,16 @@ func launchProxy(options launchOptions) (proxyState, error) {
 	}
 	defer logHandle.Close()
 
-	command := exec.Command(os.Args[0],
+	executable, err := os.Executable()
+	if err != nil {
+		return proxyState{}, fail("PROXY_START_FAILED", "无法定位当前可执行文件：%v", err)
+	}
+	executable, err = filepath.Abs(executable)
+	if err != nil {
+		return proxyState{}, fail("PROXY_START_FAILED", "无法解析当前可执行文件路径：%v", err)
+	}
+
+	command := exec.Command(executable,
 		"__proxy",
 		"--state-file", options.Paths.ProxyStatus,
 		"--log-file", options.Paths.ProxyLog,
@@ -143,7 +157,7 @@ func launchProxy(options launchOptions) (proxyState, error) {
 	}
 	_ = os.Remove(options.Paths.ProxyStatus)
 	pid := command.Process.Pid
-	status, err := waitForProxy(options.Paths, pid, runID, proxyStartTimeout)
+	status, err := waitForProxyContext(options.Context, options.Paths, pid, runID, proxyStartTimeout)
 	if err != nil {
 		_ = command.Process.Kill()
 		_, _ = command.Process.Wait()
@@ -153,9 +167,16 @@ func launchProxy(options launchOptions) (proxyState, error) {
 }
 
 func waitForProxy(filePaths paths, pid int, runID string, timeout time.Duration) (proxyState, error) {
+	return waitForProxyContext(context.Background(), filePaths, pid, runID, timeout)
+}
+
+func waitForProxyContext(ctx context.Context, filePaths paths, pid int, runID string, timeout time.Duration) (proxyState, error) {
 	deadline := time.Now().Add(timeout)
 	var last proxyState
 	for time.Now().Before(deadline) {
+		if err := ctx.Err(); err != nil {
+			return proxyState{}, err
+		}
 		status, err := inspectProxy(filePaths.ProxyStatus)
 		if err == nil {
 			last = status
@@ -169,7 +190,11 @@ func waitForProxy(filePaths paths, pid int, runID string, timeout time.Duration)
 		if !processExists(pid) {
 			return proxyState{}, proxyFailure(err, filePaths, pid, "代理进程在启动期间退出", last)
 		}
-		time.Sleep(200 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			return proxyState{}, ctx.Err()
+		case <-time.After(200 * time.Millisecond):
+		}
 	}
 	return proxyState{}, proxyFailure(nil, filePaths, pid, "代理启动超时", last)
 }

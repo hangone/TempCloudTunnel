@@ -2,6 +2,7 @@ package app
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -13,6 +14,7 @@ type paths struct {
 	ProxyStatus string
 	ProxyLog    string
 	KnownHosts  string
+	WatchdogPID string
 }
 
 func resolvePaths(configured string) (paths, error) {
@@ -41,17 +43,38 @@ func resolvePaths(configured string) (paths, error) {
 		ProxyStatus: filepath.Join(absolute, "proxy-status.json"),
 		ProxyLog:    filepath.Join(absolute, "proxy.log"),
 		KnownHosts:  filepath.Join(absolute, "known_hosts"),
+		WatchdogPID: filepath.Join(absolute, "watchdog.pid"),
 	}, nil
 }
 
 func ensureStateDir(path string) error {
-	if err := os.MkdirAll(path, 0o700); err != nil {
+	created, err := mkdirPrivate(path)
+	if err != nil {
 		return fail("STATE_DIR_CREATE_FAILED", "无法创建状态目录 %s：%v", path, err)
 	}
-	if err := os.Chmod(path, 0o700); err != nil {
-		return fail("STATE_DIR_PERMISSIONS_FAILED", "无法设置状态目录权限 %s：%v", path, err)
+	if created {
+		if err := os.Chmod(path, 0o700); err != nil {
+			return fail("STATE_DIR_PERMISSIONS_FAILED", "无法设置状态目录权限 %s：%v", path, err)
+		}
 	}
 	return nil
+}
+
+func mkdirPrivate(path string) (bool, error) {
+	info, err := os.Stat(path)
+	if err == nil {
+		if !info.IsDir() {
+			return false, fmt.Errorf("%s 不是目录", path)
+		}
+		return false, nil
+	}
+	if !errors.Is(err, fs.ErrNotExist) {
+		return false, err
+	}
+	if err := os.MkdirAll(path, 0o700); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func fileExists(path string) bool {

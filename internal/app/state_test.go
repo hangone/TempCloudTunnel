@@ -1,12 +1,21 @@
 package app
 
 import (
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 )
+
+func writeStateFixture(t *testing.T, path, content string, mode os.FileMode) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, mode); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestSaveMachineStateUsesPrivatePermissions(t *testing.T) {
 	stateDir := filepath.Join(t.TempDir(), "nested", "tct")
@@ -32,83 +41,114 @@ func TestSaveMachineStateUsesPrivatePermissions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if loaded.InstanceID != state.InstanceID || loaded.Region != state.Region {
+	if loaded == nil || *loaded != *state || loaded.Version != stateVersion || loaded.UpdatedAt == "" {
 		t.Fatalf("读取状态 = %#v", loaded)
 	}
 }
 
 func TestSaveMachineStateRepairsInsecurePermissions(t *testing.T) {
 	stateDir := t.TempDir()
-	if err := os.Chmod(stateDir, 0o755); err != nil {
+	if err := os.Chmod(stateDir, 0o750); err != nil {
 		t.Fatal(err)
 	}
 	stateFile := filepath.Join(stateDir, "state.json")
-	if err := os.WriteFile(stateFile, []byte("{}"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(stateFile, 0o644); err != nil {
-		t.Fatal(err)
-	}
+	writeStateFixture(t, stateFile, "{}", 0o644)
 
 	if err := saveMachineState(stateFile, &machineState{InstanceID: "ins-repaired", Region: "ap-beijing"}); err != nil {
 		t.Fatal(err)
 	}
-	assertPermission(t, stateDir, 0o700)
+	assertPermission(t, stateDir, 0o750)
 	assertPermission(t, stateFile, 0o600)
 }
 
 func TestLoadMachineStateRejectsCorruptJSON(t *testing.T) {
-	stateDir := t.TempDir()
-	stateFile := filepath.Join(stateDir, "state.json")
-	if err := os.WriteFile(stateFile, []byte(`{"version":1,"instance_id":`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
+	stateFile := filepath.Join(t.TempDir(), "state.json")
+	writeStateFixture(t, stateFile, `{"version":1,"instance_id":`, 0o600)
 	_, err := loadMachineState(stateFile)
 	assertAppError(t, err, "STATE_INVALID")
 }
 
 func TestLoadMachineStateRejectsInsecurePermissions(t *testing.T) {
-	stateDir := t.TempDir()
-	stateFile := filepath.Join(stateDir, "state.json")
-	content, err := json.Marshal(machineState{
-		Version:    stateVersion,
-		InstanceID: "ins-insecure",
-		Region:     "ap-guangzhou",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(stateFile, content, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(stateFile, 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	_, err = loadMachineState(stateFile)
-	assertAppError(t, err, "STATE_PERMISSIONS_INSECURE")
-	appErr := &Error{}
-	if !errors.As(err, &appErr) {
-		t.Fatalf("错误类型 = %T", err)
-	}
-	details, ok := appErr.Details.(map[string]any)
-	if !ok {
-		t.Fatalf("错误详情 = %#v", appErr.Details)
-	}
-	if details["mode"] != "0644" {
-		t.Fatalf("错误详情权限 = %v，期望 0644", details["mode"])
+	stateFile := filepath.Join(t.TempDir(), "state.json")
+	writeStateFixture(t, stateFile, `{"version":1,"instance_id":"ins-insecure"}`, 0o644)
+	_, err := loadMachineState(stateFile)
+	details := assertAppError(t, err, "STATE_PERMISSIONS_INSECURE").Details.(map[string]any)
+	if details["mode"] != "0644" || details["path"] != stateFile {
+		t.Fatalf("权限错误详情 = %v", details)
 	}
 }
 
 func TestLoadProxyStateRejectsCorruptJSON(t *testing.T) {
 	stateFile := filepath.Join(t.TempDir(), "proxy-status.json")
-	if err := os.WriteFile(stateFile, []byte(`{"state":`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
+	writeStateFixture(t, stateFile, `{"state":`, 0o600)
 	_, err := loadProxyState(stateFile)
 	assertAppError(t, err, "RUNTIME_STATE_INVALID")
+}
+
+func TestStateFileChecks(t *testing.T) {
+	dir := t.TempDir()
+	path := pendingRunPath(dir, "test")
+	if state, err := loadMachineState(path); state != nil || err != nil {
+		t.Fatalf("缺失的实例状态 = %v, %v", state, err)
+	}
+	if state, err := loadProxyState(path); state.State != "stopped" || err != nil {
+		t.Fatalf("缺失的代理状态 = %v, %v", state, err)
+	}
+	writeStateFixture(t, path, "{", 0o644)
+	_, err := loadProxyState(path)
+	assertAppError(t, err, "RUNTIME_STATE_PERMISSIONS")
+	_, err = loadPendingRuns(dir)
+	assertAppError(t, err, "PENDING_STATE_PERMISSIONS")
+	writeStateFixture(t, path, "{", 0o600)
+	_, err = loadPendingRuns(dir)
+	assertAppError(t, err, "PENDING_STATE_INVALID")
+	writeStateFixture(t, path, "{}", 0o600)
+	_, err = loadPendingRuns(dir)
+	assertAppError(t, err, "PENDING_STATE_INCOMPLETE")
+	_, err = loadProxyState(path)
+	assertAppError(t, err, "RUNTIME_STATE_INVALID")
+	_, err = loadMachineState(path)
+	details := assertAppError(t, err, "STATE_VERSION_UNSUPPORTED").Details.(map[string]any)
+	if version, ok := details["version"]; !ok || version != nil || details["expected"] != stateVersion {
+		t.Fatalf("版本错误详情 = %v", details)
+	}
+}
+
+func TestStateSymlinkRejected(t *testing.T) {
+	dir := t.TempDir()
+	path := pendingRunPath(dir, "link")
+	if err := os.Symlink(filepath.Join(dir, "missing"), path); err != nil {
+		t.Fatal(err)
+	}
+	_, err := loadMachineState(path)
+	assertAppError(t, err, "STATE_INVALID")
+	_, err = loadProxyState(path)
+	assertAppError(t, err, "RUNTIME_STATE_INVALID")
+	_, err = loadPendingRuns(dir)
+	assertAppError(t, err, "PENDING_STATE_PERMISSIONS")
+}
+
+func TestProxyStatusWriterGuards(t *testing.T) {
+	writer := proxyStatusWriter{path: filepath.Join(t.TempDir(), "proxy-status.json")}
+	running := proxyState{State: "running", RunID: "current"}
+	for _, existing := range []proxyState{{State: "stopped"}, {State: "running", RunID: "other"}} {
+		if err := saveProxyState(writer.path, existing); err != nil {
+			t.Fatal(err)
+		}
+		if err := writer.save(running); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := loadProxyState(writer.path); err != nil || got != existing {
+			t.Fatalf("写入后代理状态 = %+v, %v，期望 %+v", got, err, existing)
+		}
+	}
+	writeStateFixture(t, writer.path, "{", 0o600)
+	if err := writer.save(running); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := inspectProxy(writer.path); err != nil || got.State != "stale" || got.RunID != running.RunID {
+		t.Fatalf("代理状态 = %+v, %v", got, err)
+	}
 }
 
 func assertPermission(t *testing.T, path string, want os.FileMode) {
@@ -122,7 +162,7 @@ func assertPermission(t *testing.T, path string, want os.FileMode) {
 	}
 }
 
-func assertAppError(t *testing.T, err error, code string) {
+func assertAppError(t *testing.T, err error, code string) *Error {
 	t.Helper()
 	if err == nil {
 		t.Fatalf("期望错误码 %s，实际没有错误", code)
@@ -137,4 +177,5 @@ func assertAppError(t *testing.T, err error, code string) {
 	if appErr.ExitCode != 1 {
 		t.Fatalf("错误退出码 = %d，期望 1", appErr.ExitCode)
 	}
+	return appErr
 }

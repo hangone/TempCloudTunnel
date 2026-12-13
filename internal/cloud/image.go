@@ -1,8 +1,9 @@
 package cloud
 
 import (
+	"cmp"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 )
 
@@ -19,16 +20,11 @@ type ImageCandidate struct {
 	Deprecated   bool
 }
 
-type imageScore struct {
-	image ImageCandidate
-	rank  int
-	extra int
-	uefi  int
-}
+var versionPattern = regexp.MustCompile(`Ubuntu (?:Server )?(\d{2}\.\d{2})`)
 
 func ChooseImage(images []ImageCandidate) (ImageCandidate, bool) {
-	usable := make([]imageScore, 0, len(images))
-	versionPattern := regexp.MustCompile(`Ubuntu (?:Server )?(\d{2}\.\d{2})`)
+	var best ImageCandidate
+	var bestRank, bestExtra, bestUEFI int
 	for _, image := range images {
 		if image.ID == "" || image.State != "NORMAL" || image.Source != "OFFICIAL" || image.Deprecated {
 			continue
@@ -40,12 +36,12 @@ func ChooseImage(images []ImageCandidate) (ImageCandidate, bool) {
 		if len(match) != 2 {
 			continue
 		}
-		versionRank := len(PreferredUbuntu)
-		for index, version := range PreferredUbuntu {
-			if match[1] == version {
-				versionRank = index
-				break
-			}
+		versionRank := slices.Index(PreferredUbuntu, match[1])
+		if versionRank < 0 {
+			versionRank = len(PreferredUbuntu)
+		}
+		if best.ID != "" && versionRank > bestRank {
+			continue
 		}
 		upperName := strings.ToUpper(image.Name)
 		extra := 0
@@ -58,26 +54,11 @@ func ChooseImage(images []ImageCandidate) (ImageCandidate, bool) {
 		if strings.Contains(upperName, "UEFI") {
 			uefi = 1
 		}
-		usable = append(usable, imageScore{image: image, rank: versionRank, extra: extra, uefi: uefi})
+		if best.ID == "" || cmp.Or(versionRank-bestRank, extra-bestExtra, uefi-bestUEFI, strings.Compare(image.ID, best.ID)) < 0 {
+			best, bestRank, bestExtra, bestUEFI = image, versionRank, extra, uefi
+		}
 	}
-	if len(usable) == 0 {
-		return ImageCandidate{}, false
-	}
-	sort.Slice(usable, func(left, right int) bool {
-		a := usable[left]
-		b := usable[right]
-		if a.rank != b.rank {
-			return a.rank < b.rank
-		}
-		if a.extra != b.extra {
-			return a.extra < b.extra
-		}
-		if a.uefi != b.uefi {
-			return a.uefi < b.uefi
-		}
-		return a.image.ID < b.image.ID
-	})
-	return usable[0].image, true
+	return best, best.ID != ""
 }
 
 func ImageCompatible(image ImageCandidate, instanceType, architecture string) bool {
@@ -93,12 +74,13 @@ func ImageCompatible(image ImageCandidate, instanceType, architecture string) bo
 }
 
 func NormalizeArch(architecture string) string {
-	switch strings.ToLower(strings.TrimSpace(architecture)) {
+	architecture = strings.ToLower(strings.TrimSpace(architecture))
+	switch architecture {
 	case "arm", "arm64", "arm_64", "aarch64":
 		return "arm"
 	case "amd64", "x86", "x86-64", "x86_64":
 		return "x86_64"
 	default:
-		return strings.ToLower(strings.TrimSpace(architecture))
+		return architecture
 	}
 }

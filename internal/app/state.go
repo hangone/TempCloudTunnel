@@ -52,42 +52,78 @@ type machineState struct {
 	CloudState         string  `json:"cloud_state,omitempty"`
 	ListenHost         string  `json:"listen_host,omitempty"`
 	ListenPort         int     `json:"listen_port,omitempty"`
+	TTL                string  `json:"ttl,omitempty"`
+	ExpiresAt          string  `json:"expires_at,omitempty"`
 	UpdatedAt          string  `json:"updated_at"`
 }
 
+type stateFileKind struct {
+	label, unreadable, invalid string
+}
+
+var (
+	machineFile = stateFileKind{"状态文件", "STATE_UNREADABLE", "STATE_INVALID"}
+	pendingFile = stateFileKind{"待确认记录", "PENDING_STATE_UNREADABLE", "PENDING_STATE_INVALID"}
+	proxyFile   = stateFileKind{"代理状态文件", "RUNTIME_STATE_INVALID", "RUNTIME_STATE_INVALID"}
+)
+
+func (kind stateFileKind) read(path string, target any) (bool, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if kind != pendingFile && errors.Is(err, fs.ErrNotExist) {
+			return false, nil
+		}
+		if kind == proxyFile {
+			return false, proxyReadError(path, err)
+		}
+		return false, fail(kind.unreadable, "无法检查%s %s：%v", kind.label, path, err)
+	}
+	mode := info.Mode()
+	if !mode.IsRegular() || mode.Perm()&0o077 != 0 {
+		switch kind {
+		case pendingFile:
+			return false, fail("PENDING_STATE_PERMISSIONS", "待确认记录必须是权限 0600 的普通文件：%s", path)
+		case proxyFile:
+			if !mode.IsRegular() {
+				return false, fail(kind.invalid, "代理状态路径不是普通文件：%s", path)
+			}
+			return false, fail("RUNTIME_STATE_PERMISSIONS", "代理状态文件 %s 的权限是 %04o，请运行 chmod 600 修正。", path, mode.Perm())
+		default:
+			if !mode.IsRegular() {
+				return false, fail(kind.invalid, "状态文件必须是普通文件：%s", path)
+			}
+			return false, failDetails("STATE_PERMISSIONS_INSECURE", "状态文件权限必须是 0600。", map[string]any{
+				"path": path, "mode": fmt.Sprintf("%04o", mode.Perm()),
+			})
+		}
+	}
+	content, err := os.ReadFile(path)
+	if err != nil {
+		return false, fail(kind.unreadable, "无法读取%s %s：%v", kind.label, path, err)
+	}
+	if err := json.Unmarshal(content, target); err != nil {
+		return false, fail(kind.invalid, "%s不是有效 JSON：%s", kind.label, path)
+	}
+	return true, nil
+}
+
 func pendingRunPath(stateDir, runID string) string {
-	return filepath.Join(stateDir, fmt.Sprintf("pending-run-%s.json", runID))
+	return filepath.Join(stateDir, "pending-run-"+runID+".json")
 }
 
 func loadPendingRuns(stateDir string) ([]pendingRun, error) {
-	matches, err := filepath.Glob(filepath.Join(stateDir, "pending-run-*.json"))
+	matches, err := filepath.Glob(pendingRunPath(stateDir, "*"))
 	if err != nil {
 		return nil, fail("PENDING_STATE_INVALID", "无法检查待确认的实例创建记录：%v", err)
 	}
 	records := make([]pendingRun, 0, len(matches))
 	for _, match := range matches {
-		info, statErr := os.Lstat(match)
-		if statErr != nil {
-			return nil, fail("PENDING_STATE_UNREADABLE", "无法检查待确认记录 %s：%v", match, statErr)
-		}
-		if !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 {
-			return nil, fail("PENDING_STATE_PERMISSIONS", "待确认记录必须是权限 0600 的普通文件：%s", match)
-		}
-		content, readErr := os.ReadFile(match)
-		if readErr != nil {
-			return nil, fail("PENDING_STATE_UNREADABLE", "无法读取待确认记录 %s：%v", match, readErr)
-		}
 		var record pendingRun
-		if err := json.Unmarshal(content, &record); err != nil {
-			return nil, fail("PENDING_STATE_INVALID", "待确认记录不是有效 JSON：%s", match)
+		if _, err := pendingFile.read(match, &record); err != nil {
+			return nil, err
 		}
-		if record.Version != stateVersion ||
-			record.RunID == "" ||
-			record.Region == "" ||
-			record.Zone == "" ||
-			record.InstanceType == "" ||
-			record.ImageID == "" ||
-			record.SecurityGroup == "" {
+		if record.Version != stateVersion || record.RunID == "" || record.Region == "" || record.Zone == "" ||
+			record.InstanceType == "" || record.ImageID == "" || record.SecurityGroup == "" {
 			return nil, fail("PENDING_STATE_INCOMPLETE", "待确认记录缺少必要字段：%s", match)
 		}
 		records = append(records, record)
@@ -106,32 +142,12 @@ func removePendingRun(stateDir, runID string) error {
 }
 
 func loadMachineState(path string) (*machineState, error) {
-	info, err := os.Lstat(path)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, fail("STATE_UNREADABLE", "无法检查状态文件 %s：%v", path, err)
-	}
-	if !info.Mode().IsRegular() {
-		return nil, fail("STATE_INVALID", "状态文件必须是普通文件：%s", path)
-	}
-	if info.Mode().Perm()&0o077 != 0 {
-		return nil, failDetails("STATE_PERMISSIONS_INSECURE", "状态文件权限必须是 0600。", map[string]any{
-			"path": path,
-			"mode": fmt.Sprintf("%04o", info.Mode().Perm()),
-		})
-	}
-	content, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fail("STATE_UNREADABLE", "无法读取状态文件 %s：%v", path, err)
-	}
 	var state struct {
 		machineState
 		Version *int `json:"version"`
 	}
-	if err := json.Unmarshal(content, &state); err != nil {
-		return nil, fail("STATE_INVALID", "状态文件不是有效 JSON：%s", path)
+	if found, err := machineFile.read(path, &state); err != nil || !found {
+		return nil, err
 	}
 	if state.Version == nil || *state.Version != stateVersion {
 		version := any(nil)
@@ -155,22 +171,20 @@ func saveMachineState(path string, state *machineState) error {
 }
 
 func writePrivateJSON(path string, value any) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return fail("STATE_DIR_CREATE_FAILED", "无法创建状态目录 %s：%v", filepath.Dir(path), err)
-	}
-	if err := os.Chmod(filepath.Dir(path), 0o700); err != nil {
-		return fail("STATE_DIR_PERMISSIONS_FAILED", "无法设置状态目录权限：%v", err)
+	directory := filepath.Dir(path)
+	if err := ensureStateDir(directory); err != nil {
+		return err
 	}
 	encoded, err := json.MarshalIndent(value, "", "  ")
 	if err != nil {
 		return fail("STATE_ENCODE_FAILED", "无法编码状态文件：%v", err)
 	}
 	encoded = append(encoded, '\n')
-	temporary := fmt.Sprintf("%s.%d.tmp", path, os.Getpid())
-	handle, err := os.OpenFile(temporary, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	handle, err := os.CreateTemp(directory, ".state-*.tmp")
 	if err != nil {
 		return fail("STATE_WRITE_FAILED", "无法写入临时状态文件：%v", err)
 	}
+	temporary := handle.Name()
 	removeTemporary := true
 	defer func() {
 		_ = handle.Close()
@@ -194,7 +208,7 @@ func writePrivateJSON(path string, value any) error {
 		return fail("STATE_RENAME_FAILED", "无法替换状态文件 %s：%v", path, err)
 	}
 	removeTemporary = false
-	if err := syncDirectory(filepath.Dir(path)); err != nil {
+	if err := syncDirectory(directory); err != nil {
 		return fail("STATE_SYNC_FAILED", "无法同步状态目录：%v", err)
 	}
 	return nil

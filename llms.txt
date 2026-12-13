@@ -1,0 +1,173 @@
+# TempCloudTunnel
+
+> tct 是 Go 单二进制 CLI，用腾讯云抢占式 CVM 创建低价 Ubuntu 实例，自动建安全组、开 SSH 隧道，在本机提供 socks5h://127.0.0.1:1080 代理，支持交互面板、交互 shell、一次性 exec、JSON 输出、Agent Skill 和资源恢复。终端默认显示中文表格和状态面板，机器读取时使用 JSON。
+
+## 安装
+
+- 源码构建：`git clone https://github.com/hangone/TempCloudTunnel.git && cd TempCloudTunnel && go build -o tct ./cmd/tct`
+- Go 安装：`go install github.com/hangone/TempCloudTunnel/cmd/tct@latest`
+- 预编译包：https://github.com/hangone/TempCloudTunnel/releases
+- 初始化凭据：`tct init`，写入 `~/.config/tct/credentials.json`（0600）和 `~/.config/tct/config.json`
+
+## 首次使用
+
+人类用户的七步路径是安装、`tct init`、`tct quickstart`、`tct quickstart --yes`、`eval "$(tct env)"`、`tct tui`、`tct down`。`tct quickstart` 只显示步骤，默认不创建资源。确认后运行 `tct quickstart --yes`，依次执行 doctor、plan、up、check。也可以按 `tct init`、`tct plan`、`tct up --ttl 30m`、`tct check` 分步执行。
+
+终端直接运行 `tct` 显示欢迎页和下一步命令。`tct tui` 打开交互面板，展示环境、凭据、实例、代理、SOCKS URL、到期时间和快捷动作。面板需要交互式终端，通过管道运行返回 `INTERACTIVE_TERMINAL_REQUIRED`，`tct tui --json` 返回面板状态快照。
+
+输出格式有四处来源，优先级从高到低：`--text`/`--json`、`--output auto|text|json`、配置文件 `output`、内置 `auto`。`auto` 在终端输出中文表格和状态面板，在管道或文件输出 JSON。配置文件 `output` 设为 `json` 时终端显示 JSON，运行 `tct config set output auto` 恢复中文输出。
+
+## 人类模式与 AI 模式
+
+人类入口是 `tct tui`、`tct quickstart`、`tct status`、`tct list`、`tct plan`、`tct doctor`。默认 `auto` 在终端渲染中文表格和状态面板，示例：
+
+```text
+状态       正在使用
+实例       ins-xxxxxxxx / TempCloudTunnel / S5.MEDIUM4 / 203.0.113.10
+云端状态   运行中
+代理状态   运行中
+SOCKS URL  socks5h://127.0.0.1:1080
+到期时间   2026-12-13T04:01:30Z
+```
+
+AI 入口是 Agent Skill、`tct mcp`、`tct commands --json`，以及任意管理命令显式加 `--json`。Skill 提供流程和成本约束，MCP 提供 11 个结构化工具，`--json` 提供单次调用的稳定契约。机器读取时不要依赖表格排版，直接解析 JSON。
+
+## 核心命令
+
+- `tct tui`：打开交互面板，展示环境、凭据、实例、代理、SOCKS URL、到期时间和快捷动作。需要交互式终端，非 TTY 返回 INTERACTIVE_TERMINAL_REQUIRED，`--json` 返回面板状态快照
+- `tct quickstart`：显示首次使用步骤，默认不访问腾讯云也不创建资源。`tct quickstart --yes` 依次运行 doctor、plan、up、check，创建按秒计费实例
+- `tct plan`：查询可售 SPOTPAID 机型，按小时价排序，不创建资源
+- `tct up --ttl 2h`：创建或复用实例，启动 SOCKS5。不传 `--ttl` 时实例不会自动过期，会持续计费。watchdog 到本机执行 down，机器休眠或关机后不触发
+- `tct status`：查看实例、代理和云端状态
+- `tct shell`：交互式 SSH shell
+- `tct exec -- COMMAND`：一次性远端命令，支持 `--stream` 和 `--timeout 30s`
+- `tct check`：通过本机 SOCKS5 请求出口 IP，返回 exit_ip 和 status_code
+- `tct env --shell sh|fish|powershell`：输出 ALL_PROXY、HTTP_PROXY、HTTPS_PROXY、NO_PROXY 和各自小写形式共 8 个变量，6 个代理变量的值都是 `socks5h://127.0.0.1:1080`，sh 格式末尾执行 `unset SOCKS5_PROXY`
+- `tct stop` / `tct restart`：只操作本地 SOCKS5，保留云实例
+- `tct list`：合并本地状态和云端 ManagedBy=tct 实例，标出 orphan
+- `tct terminate --region R --instance-id I --yes`：终止指定实例
+- `tct reap`：按本地状态文件里的 expires_at 清理当前记录的实例，不扫描云端
+- `tct down`：停止代理、终止实例、删除安全组
+- `tct doctor`：checks 数组依次包含 go、platform、state_dir、credentials、cloud_client、proxy_status、default_port，凭据可用且未传 `--offline` 时追加 credentials_online。输出 `ready` 布尔值，`--offline` 跳过在线认证
+- `tct logs`：读取或跟随代理日志
+- `tct regions`：列出可访问地域
+- `tct config path|show|get|set|init`：读写配置
+- `tct commands`：输出机器可读命令目录，含参数 schema 和示例
+- `tct guide quickstart|credentials|agent|mcp|skill|troubleshooting`：终端内置教程，加 `--json` 返回 `data.topic` 和 `data.content`
+- `tct completion bash|zsh|fish|powershell|pwsh`：生成补全脚本，加 `--json` 返回 `data.shell` 和 `data.script`
+- `tct skill show|path|install`：查看或安装 Agent Skill。`--client codex|claude|agents`，`--project` 安装到当前项目，`--dest PATH` 安装到指定位置，`--force` 覆盖旧版本
+- `tct mcp`：启动 MCP stdio 服务
+
+## JSON 契约
+
+管理命令使用 `output=auto`。终端里输出中文表格和状态面板，接入管道或文件时输出单个 JSON 文档。`--text` 强制文本，`--json` 强制 JSON，`--output auto|text|json` 显式指定格式。优先级从高到低是 `--text`/`--json`、`--output`、配置文件 `output`、内置 `auto`。Agent 调用时显式加 `--json`，结果与终端类型无关。
+
+成功：
+
+```json
+{"ok": true, "command": "up", "data": {}, "generated_at": "2026-12-13T00:00:00Z"}
+```
+
+失败：
+
+```json
+{"ok": false, "command": "plan", "error": {"code": "NO_SELLABLE_CANDIDATE", "message": "...", "details": {}, "hint": "..."}, "generated_at": "2026-12-13T00:00:00Z"}
+```
+
+退出码：0 成功，1 运行错误，2 参数错误。读取 `ok`、`error.code` 和 `error.hint` 判断结果和修复动作。`exec` 远端命令非零退出时，进程用远端退出码结束，结果在 `error.details.exit_code`、`stdout`、`stderr`。
+
+`tct help COMMAND` 接受 `--json` 和 `--text` 并输出同样的文本帮助，报错时 `--text` 输出人类可读错误。`tct logs --follow` 与 `--json` 同时使用时输出文本流。
+
+`status`、`list` 和 `doctor` 在凭据缺失时仍返回成功结果，并带 `credentials_error`。`status` 只有本地存在实例状态时才输出 `credentials_error` 和 `cloud.state: UNKNOWN`，没有实例时返回空状态和下一命令。`status` 还带 `proxy_error` 字段，记录代理状态文件的读取错误。
+
+常用错误码：
+
+- `CREDENTIALS_MISSING`：没有凭据，运行 `tct init`
+- `CREDENTIAL_VERIFY_FAILED`：在线验证失败，检查密钥和 CAM 权限
+- `NO_SELLABLE_CANDIDATE`：预算内没有可售机型，放宽 `--max-hourly` 或换地域
+- `INSTANCE_QUERY_UNCONFIRMED`：腾讯云没有返回实例记录，保留本地状态，检查网络后重试
+- `PROXY_START_FAILED`：本地代理启动失败，换 `--listen-port` 后运行 `tct logs`
+- `CONFIRMATION_REQUIRED`：缺少 `--yes` 或 `confirmed=true`
+
+## 标准 Agent 工作流
+
+先运行 `tct doctor --json`，读取 `data.ready`。`ready=true` 后按顺序执行：
+
+1. `tct quickstart --json` 读取 `data.steps` 和 `data.next_command`，确认流程和默认 TTL
+2. `tct plan --max-hourly 0.08 --json` 选出预算内机型，`data.recommended` 是首选
+3. `tct up --ttl 1h --json` 创建实例并启动 SOCKS5
+4. `tct status --json` 核对实例、代理和云端状态
+5. `tct check --json` 验证出口 IP
+6. `tct exec --json -- COMMAND` 执行远程任务
+7. `tct down --json` 停止代理、终止实例、删除安全组
+
+异常退出后先 `tct list` 核对云端实例，本地有状态记录时再用 `tct reap --dry-run` 检查到期时间。
+
+## SOCKS5 使用
+
+`tct up` 成功后本机监听 `socks5h://127.0.0.1:1080`，域名由实例侧解析。三种用法：
+
+```bash
+eval "$(tct env)"                       # 当前 shell 注入全部代理变量
+curl --socks5-hostname 127.0.0.1:1080 https://api.ipify.org   # 单次命令
+tct check                               # 通过代理请求出口 IP
+```
+
+监听端只实现 SOCKS5，`http://127.0.0.1:1080` 会让客户端发 HTTP CONNECT 并被断开。`tct stop` 只停本地代理，实例继续计费；`tct restart` 用状态文件恢复隧道。
+
+## TTL 与清理
+
+`--ttl 2h` 写入状态文件并启动本机 watchdog，到期执行 `tct reap`，停止代理、终止实例、删除安全组。不传 `--ttl` 时实例没有到期时间，持续计费到执行 `tct down`。watchdog 在本机运行，机器休眠或关机后不触发。任务结束立即执行 `tct down`，实例被回收后 `status` 返回 `cloud.reclaimed: true`，代理进程在 SSH 断开后自行退出，清理本地记录仍用 `tct down`。
+
+## MCP 配置
+
+Codex `~/.codex/config.toml`：
+
+```toml
+[mcp_servers.tct]
+command = "tct"
+args = ["mcp"]
+```
+
+Claude Desktop `claude_desktop_config.json`：
+
+```json
+{"mcpServers": {"tct": {"command": "tct", "args": ["mcp"]}}}
+```
+
+打印其他客户端配置：`tct mcp --print-config codex|claude|cursor|vscode|claude-code`，也接受 `--print-config=codex`
+
+需要固定状态目录时用绝对路径：`tct mcp --state-dir /Users/you/.local/state/tct`。客户端配置里的 `~` 不展开。
+
+MCP 工具共 11 个：quickstart、plan、up、status、exec、check、down、logs、doctor、regions、list。`up` 不传 `ttl` 时使用配置文件的 `ttl`，默认配置没有过期时间。`quickstart` 默认只返回步骤，`apply=true` 才执行完整流程。资源：`tct://status`、`tct://commands`、`tct://state`、`tct://skill`。提示词：open-cheap-proxy、diagnose-proxy。客户端先发送 initialize，未初始化时除 initialize 和 ping 外的方法返回 -32003。
+
+## Agent Skill
+
+安装到 Codex：`tct skill install --client codex`，写入 `~/.codex/skills/tct/SKILL.md`，设置了 `CODEX_HOME` 时写入 `$CODEX_HOME/skills/tct/SKILL.md`。
+
+安装到 Claude Code：`tct skill install --client claude`，写入 `~/.claude/skills/tct/SKILL.md`。
+
+安装到当前项目：`tct skill install --project`，写入当前目录的 `.agents/skills/tct/SKILL.md`。`--client agents` 也写到这个位置。
+
+`--project` 与 `--dest` 互斥，`--project` 覆盖 `--client`。查看内容：`tct skill show`。查看路径：`tct skill path --client codex`。升级后刷新：`tct skill install --client codex --force`。单条子命令帮助：`tct help skill install`。
+
+## 约束
+
+- 抢占式实例按秒计费，公网流量另计，可能被腾讯云回收。
+- 状态目录默认 `~/.local/state/tct`，权限 0700。
+- SOCKS5 默认只监听 `127.0.0.1`。
+- 监听端只实现 SOCKS5，客户端发 HTTP CONNECT 会被直接断开。
+- pip 需要先装 PySocks，npm 和 git 直接用 `socks5h://` 代理地址。
+- Docker 守护进程只接受 HTTP 代理地址，需要本机加一层 SOCKS 到 HTTP CONNECT 的转换。
+- TTL watchdog 是本机进程，机器休眠或关机后不触发，任务结束仍要执行 `tct down`。
+- 子账号只需 CVM 和 VPC 的最小权限。
+
+## 文档
+
+- [从零上手教程](docs/tutorial.md)
+- [Agent 集成契约](docs/agent-integration.md)
+- [MCP 配置](docs/mcp.md)
+- [Agent Skill 安装](docs/skill.md)
+- [排错手册](docs/troubleshooting.md)
+- [使用场景手册](docs/cookbook.md)
+- [安全实践](docs/security.md)

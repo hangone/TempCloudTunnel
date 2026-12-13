@@ -1,9 +1,7 @@
 package app
 
 import (
-	"bytes"
 	"encoding/json"
-	"fmt"
 	"io"
 	"time"
 )
@@ -20,6 +18,7 @@ type apiError struct {
 	Code    string `json:"code"`
 	Message string `json:"message"`
 	Details any    `json:"details,omitempty"`
+	Hint    string `json:"hint,omitempty"`
 }
 
 func success(command string, data any) payload {
@@ -33,37 +32,32 @@ func success(command string, data any) payload {
 
 func failure(command string, err *Error) payload {
 	return payload{
-		OK:      false,
 		Command: command,
 		Error: &apiError{
 			Code:    err.Code,
 			Message: err.Message,
 			Details: err.Details,
+			Hint:    err.Hint,
 		},
 		GeneratedAt: now(),
 	}
 }
 
-func renderJSON(w io.Writer, value any) error {
-	encoded, err := json.MarshalIndent(value, "", "  ")
-	if err != nil {
-		return err
+func renderSuccessJSON(writer io.Writer, command string, data any) int {
+	if err := renderJSON(writer, success(command, data)); err != nil {
+		return 1
 	}
-	_, err = fmt.Fprintln(w, string(encoded))
-	return err
+	return 0
+}
+
+func renderJSON(w io.Writer, value any) error {
+	encoder := json.NewEncoder(w)
+	encoder.SetIndent("", "  ")
+	return encoder.Encode(value)
 }
 
 func renderText(w io.Writer, value payload) error {
-	if !value.OK {
-		_, err := fmt.Fprintf(w, "%s: %s\n", value.Error.Code, value.Error.Message)
-		return err
-	}
-	var buffer bytes.Buffer
-	if err := renderJSON(&buffer, value.Data); err != nil {
-		return err
-	}
-	_, err := io.Copy(w, &buffer)
-	return err
+	return renderTextPayload(w, value)
 }
 
 func now() string {

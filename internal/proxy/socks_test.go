@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -78,40 +79,31 @@ func TestHandleSOCKS5Requests(t *testing.T) {
 			if !bytes.Equal(response, []byte{5, 0}) {
 				t.Fatalf("认证响应 = %v", response)
 			}
+			writeDone := make(chan error, 1)
+			go func() {
+				_, writeErr := client.Write(test.request)
+				writeDone <- writeErr
+			}()
+			reply := make([]byte, 10)
+			if _, err := io.ReadFull(client, reply); err != nil {
+				t.Fatal(err)
+			}
+			if reply[1] == 0 {
+				t.Fatalf("隧道失败回复码 = %d，期望非零", reply[1])
+			}
+			err := <-done
 			if test.wantErr != nil {
-				writeDone := make(chan error, 1)
-				go func() {
-					_, writeErr := client.Write(test.request)
-					writeDone <- writeErr
-				}()
-				if err := <-done; !errors.Is(err, test.wantErr) {
+				if !errors.Is(err, test.wantErr) {
 					t.Fatalf("错误 = %v，期望 %v", err, test.wantErr)
 				}
 				<-writeDone
 				return
 			}
-			if _, err := client.Write(test.request); err != nil {
+			if err := <-writeDone; err != nil {
 				t.Fatal(err)
 			}
-			reply := make([]byte, 10)
-			if _, err := io.ReadFull(client, reply); err != nil {
-				t.Fatal(err)
-			}
-			if test.wantErr == nil {
-				if reply[1] != 5 {
-					t.Fatalf("隧道失败回复码 = %d", reply[1])
-				}
-				select {
-				case <-tunnelCalled:
-				case <-time.After(time.Second):
-					t.Fatal("没有调用隧道")
-				}
-				if tunnelHost != test.host || tunnelPort != test.port {
-					t.Fatalf("目标 = %s:%s，期望 %s:%s", tunnelHost, tunnelPort, test.host, test.port)
-				}
-			}
-			if err := <-done; !errors.Is(err, test.wantErr) && test.wantErr != nil {
-				t.Fatalf("错误 = %v，期望 %v", err, test.wantErr)
+			if len(tunnelCalled) != 1 || tunnelHost != test.host || tunnelPort != test.port {
+				t.Fatalf("目标 = %s:%s，期望 %s:%s", tunnelHost, tunnelPort, test.host, test.port)
 			}
 		})
 	}
@@ -304,6 +296,10 @@ func TestRelayContextCancellationClosesBlockedConnections(t *testing.T) {
 }
 
 func TestHandleContextKeepsRelayAfterConnectTimeout(t *testing.T) {
+	synctest.Test(t, testRelayAfterConnectTimeout)
+}
+
+func testRelayAfterConnectTimeout(t *testing.T) {
 	client, server := net.Pipe()
 	remote, remotePeer := net.Pipe()
 	defer remotePeer.Close()

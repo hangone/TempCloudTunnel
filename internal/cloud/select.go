@@ -14,66 +14,62 @@ var StockOrder = map[string]int{
 	"UnderStock":  2,
 }
 
-type ScanRegionFunc func(context.Context, string) ([]Candidate, error)
+func QueryRegions[Item any](ctx context.Context, regions []string, query func(context.Context, string) ([]Item, error)) ([][]Item, []error) {
+	perRegion := make([][]Item, len(regions))
+	errorsByIndex := make([]error, len(regions))
+	if ctx.Err() != nil {
+		return perRegion, errorsByIndex
+	}
+	if len(regions) == 1 {
+		perRegion[0], errorsByIndex[0] = query(ctx, regions[0])
+		return perRegion, errorsByIndex
+	}
+	jobs := make(chan int, len(regions))
+	for index := range regions {
+		jobs <- index
+	}
+	close(jobs)
+	var group sync.WaitGroup
+	for range min(8, len(regions)) {
+		group.Go(func() {
+			for index := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				perRegion[index], errorsByIndex[index] = query(ctx, regions[index])
+			}
+		})
+	}
+	group.Wait()
+	return perRegion, errorsByIndex
+}
 
-func ScanAll(ctx context.Context, regions []string, scan ScanRegionFunc) (ScanResult, error) {
+func ScanAll(ctx context.Context, regions []string, scan func(context.Context, string) ([]Candidate, error)) (ScanResult, error) {
 	result := ScanResult{}
 	if len(regions) == 0 {
 		return result, fmt.Errorf("没有可扫描的地域")
 	}
-	workers := 8
-	if len(regions) < workers {
-		workers = len(regions)
-	}
-	type regionResult struct {
-		index      int
-		candidates []Candidate
-		err        error
-	}
-	jobs := make(chan int)
-	results := make(chan regionResult, len(regions))
-	var group sync.WaitGroup
-	for worker := 0; worker < workers; worker++ {
-		group.Add(1)
-		go func() {
-			defer group.Done()
-			for index := range jobs {
-				region := regions[index]
-				candidates, err := scan(ctx, region)
-				results <- regionResult{index: index, candidates: candidates, err: err}
-			}
-		}()
-	}
-	go func() {
-		for index := range regions {
-			jobs <- index
-		}
-		close(jobs)
-		group.Wait()
-		close(results)
-	}()
-
-	perRegion := make([][]Candidate, len(regions))
-	errorsByIndex := make([]error, len(regions))
-	for item := range results {
-		perRegion[item.index] = item.candidates
-		errorsByIndex[item.index] = item.err
-	}
+	perRegion, errorsByIndex := QueryRegions(ctx, regions, scan)
 	if err := ctx.Err(); err != nil {
 		return result, err
 	}
+	count := 0
+	for _, items := range perRegion {
+		count += len(items)
+	}
+	result.Candidates = make([]Candidate, 0, count)
 	for index, region := range regions {
 		result.Candidates = append(result.Candidates, perRegion[index]...)
-		if errorsByIndex[index] != nil {
+		if err := errorsByIndex[index]; err != nil {
 			code := "REGION_SCAN_FAILED"
-			if IsImageIncompatible(errorsByIndex[index]) {
+			if IsImageIncompatible(err) {
 				code = "IMAGE_INCOMPATIBLE"
 			}
 			result.Errors = append(result.Errors, QueryError{
 				Region:  region,
 				Code:    code,
-				Message: errorText(errorsByIndex[index]),
-				Err:     errorsByIndex[index],
+				Message: err.Error(),
+				Err:     err,
 			})
 		}
 	}
@@ -83,13 +79,12 @@ func ScanAll(ctx context.Context, regions []string, scan ScanRegionFunc) (ScanRe
 
 func Rank(candidates []Candidate) {
 	sort.Slice(candidates, func(left, right int) bool {
-		a := candidates[left]
-		b := candidates[right]
-		if a.Hourly != b.Hourly {
-			return a.Hourly < b.Hourly
+		first, second := &candidates[left], &candidates[right]
+		if first.Hourly != second.Hourly {
+			return first.Hourly < second.Hourly
 		}
-		aStock, aOK := StockOrder[a.Stock]
-		bStock, bOK := StockOrder[b.Stock]
+		aStock, aOK := StockOrder[first.Stock]
+		bStock, bOK := StockOrder[second.Stock]
 		if !aOK {
 			aStock = 3
 		}
@@ -99,13 +94,13 @@ func Rank(candidates []Candidate) {
 		if aStock != bStock {
 			return aStock < bStock
 		}
-		if a.Region != b.Region {
-			return a.Region < b.Region
+		if first.Region != second.Region {
+			return first.Region < second.Region
 		}
-		if a.Zone != b.Zone {
-			return a.Zone < b.Zone
+		if first.Zone != second.Zone {
+			return first.Zone < second.Zone
 		}
-		return a.InstanceType < b.InstanceType
+		return first.InstanceType < second.InstanceType
 	})
 }
 
@@ -113,13 +108,21 @@ func FilterCandidates(candidates []Candidate, maxHourly float64) []Candidate {
 	if maxHourly <= 0 {
 		return candidates
 	}
-	filtered := make([]Candidate, 0, len(candidates))
-	for _, candidate := range candidates {
-		if candidate.Hourly <= maxHourly {
-			filtered = append(filtered, candidate)
+	var filtered []Candidate
+	for index := range candidates {
+		if candidates[index].Hourly <= maxHourly {
+			if filtered != nil {
+				filtered = append(filtered, candidates[index])
+			}
+		} else if filtered == nil {
+			filtered = make([]Candidate, index, len(candidates))
+			copy(filtered, candidates[:index])
 		}
 	}
-	return filtered
+	if filtered != nil {
+		return filtered
+	}
+	return candidates
 }
 
 func InferArch(cpuType string) string {

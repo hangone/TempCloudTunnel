@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/hangone/TempCloudTunnel/internal/cloud"
@@ -88,6 +89,10 @@ func (resource *fakeResource) FindInstancesByRunID(_ context.Context, _, _ strin
 		resource.findResults = resource.findResults[1:]
 	}
 	return result, nil
+}
+
+func (resource *fakeResource) ListInstances(_ context.Context, _ string) ([]cloud.RemoteInstance, error) {
+	return nil, nil
 }
 
 func (resource *fakeResource) CreateSecurityGroup(_ context.Context, _, _, _ string, _ int) (string, error) {
@@ -244,6 +249,7 @@ func TestDoctorReadySemantics(t *testing.T) {
 			"--credentials", credentialsPath,
 			"--listen-host", defaultListenHost,
 			"--listen-port", strconv.Itoa(port),
+			"--offline",
 		}, &stdout, &stderr)
 		if exitCode != 0 || stderr.Len() != 0 {
 			t.Fatalf("退出码 = %d，stdout = %s，stderr = %s", exitCode, stdout.String(), stderr.String())
@@ -290,7 +296,8 @@ func TestDoctorReadySemantics(t *testing.T) {
 			ListenHost:      defaultListenHost,
 			ListenPort:      port,
 		}
-		data, err := execute("doctor", options, nil, nil, credentials{}, filePaths)
+		command := commandContext{Command: "doctor", Options: options, Paths: filePaths}
+		data, err := command.execute()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -464,8 +471,8 @@ func TestCustomSSHPortRequiresCustomImage(t *testing.T) {
 	}
 	var stdout, stderr bytes.Buffer
 	exitCode := Run(arguments, &stdout, &stderr)
-	if exitCode != 1 {
-		t.Fatalf("退出码 = %d，期望 1；stdout = %s，stderr = %s", exitCode, stdout.String(), stderr.String())
+	if exitCode != 2 {
+		t.Fatalf("退出码 = %d，期望 2；stdout = %s，stderr = %s", exitCode, stdout.String(), stderr.String())
 	}
 	payload := decodePayload(t, stdout.Bytes())
 	if payload.OK || payload.Error == nil || payload.Error.Code != "SSH_PORT_REQUIRES_CUSTOM_IMAGE" {
@@ -510,6 +517,9 @@ func TestDownContinuesCloudCleanupAfterProxyStopFailure(t *testing.T) {
 	instance := data["instance"].(map[string]any)
 	if !boolValue(instance["terminated"]) {
 		t.Fatalf("down 结果 = %#v", data)
+	}
+	if !fileExists(filePaths.StateFile) {
+		t.Fatal("代理未确认停止时 state.json 被删除")
 	}
 }
 
@@ -648,6 +658,36 @@ func TestDownKeepsResourcesWhenDescribeFails(t *testing.T) {
 	}
 }
 
+func TestDownTreatsEmptyDescribeAsUnconfirmed(t *testing.T) {
+	filePaths := mustResolveTestPaths(t)
+	state := &machineState{
+		InstanceID:         "ins-empty-describe",
+		Region:             "ap-guangzhou",
+		SecurityGroup:      "sg-empty-describe",
+		SecurityGroupOwned: true,
+	}
+	if err := saveMachineState(filePaths.StateFile, state); err != nil {
+		t.Fatal(err)
+	}
+	resource := &fakeResource{}
+	command := commandContext{Paths: filePaths, Resource: resource}
+	result, err := command.down()
+	requireAppCode(t, err, "INSTANCE_QUERY_UNCONFIRMED")
+	if !fileExists(filePaths.StateFile) {
+		t.Fatal("查询结果不明确时 state.json 被删除")
+	}
+	if !fileExists(command.securityGroupRecordPath(state.Region)) {
+		t.Fatal("查询结果不明确时安全组记录未保留")
+	}
+	if resource.terminateCalls != 0 || len(resource.groupsDeleted) != 0 {
+		t.Fatalf("查询结果不明确时修改了云资源：terminate=%d groups=%#v", resource.terminateCalls, resource.groupsDeleted)
+	}
+	instance := result.(map[string]any)["instance"].(map[string]any)
+	if boolValue(instance["terminated"]) {
+		t.Fatalf("查询结果不明确却报告 terminated=true：%#v", instance)
+	}
+}
+
 func TestDownKeepsSecurityGroupUntilTerminationIsConfirmed(t *testing.T) {
 	filePaths := mustResolveTestPaths(t)
 	state := &machineState{
@@ -677,6 +717,57 @@ func TestDownKeepsSecurityGroupUntilTerminationIsConfirmed(t *testing.T) {
 	instance := result.(map[string]any)["instance"].(map[string]any)
 	if boolValue(instance["terminated"]) {
 		t.Fatalf("等待超时却报告 terminated=true：%#v", instance)
+	}
+}
+
+func TestDownUnconfirmedWaitKeepsLocalState(t *testing.T) {
+	filePaths := mustResolveTestPaths(t)
+	state := &machineState{
+		InstanceID:         "ins-wait-unconfirmed",
+		Region:             "ap-guangzhou",
+		SecurityGroup:      "sg-wait-unconfirmed",
+		SecurityGroupOwned: true,
+	}
+	if err := saveMachineState(filePaths.StateFile, state); err != nil {
+		t.Fatal(err)
+	}
+	resource := &fakeResource{
+		described:         []*cloud.RemoteInstance{{ID: state.InstanceID, State: "RUNNING"}},
+		waitTerminatedErr: cloud.ErrInstanceUnconfirmed,
+	}
+	command := commandContext{Paths: filePaths, Resource: resource}
+	result, err := command.down()
+	var appErr *Error
+	if !errors.As(err, &appErr) || appErr.Code != "INSTANCE_QUERY_UNCONFIRMED" {
+		t.Fatalf("错误码 = %#v", err)
+	}
+	if len(resource.groupsDeleted) != 0 {
+		t.Fatalf("终止未确认时删除了安全组：%#v", resource.groupsDeleted)
+	}
+	if !fileExists(filePaths.StateFile) || !fileExists(command.securityGroupRecordPath(state.Region)) {
+		t.Fatal("终止未确认时删除了恢复记录")
+	}
+	instance := result.(map[string]any)["instance"].(map[string]any)
+	if boolValue(instance["terminated"]) {
+		t.Fatalf("等待未确认却报告 terminated=true：%#v", instance)
+	}
+	if instance["status"] != "UNCONFIRMED" || instance["cloud_state"] != "RUNNING" {
+		t.Fatalf("状态字段 = %#v", instance)
+	}
+}
+
+func TestGroupRetryStopsOnCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	attempts := 0
+	resource := &fakeResource{groupDeleteErr: errors.New("busy"), deleteOrder: func(string) {
+		attempts++
+		cancel()
+	}}
+	command := commandContext{Resource: resource, Paths: mustResolveTestPaths(t)}
+	err := command.deleteOwnedGroup(ctx, &machineState{SecurityGroup: "sg-test", SecurityGroupOwned: true})
+	if attempts != 1 || !errors.Is(err, context.Canceled) {
+		t.Fatalf("attempts = %d, error = %v", attempts, err)
 	}
 }
 
@@ -729,7 +820,39 @@ func TestCreateInstanceRecoversLostResponseByRunID(t *testing.T) {
 	}
 }
 
+func TestEmptyInstanceIDKeepsPendingRun(t *testing.T) {
+	resource := &fakeResource{createdIDs: []string{""}, findResults: [][]cloud.RemoteInstance{{{State: "PENDING"}}}}
+	command := commandContext{Options: defaultOptions(), Paths: mustResolveTestPaths(t), Resource: resource}
+	command.Options.SSHSource = "203.0.113.10"
+	candidate := cloud.Candidate{Region: "ap-guangzhou", Zone: "a", InstanceType: "small", ImageID: "img-test"}
+	_, err := command.createInstance(t.Context(), []cloud.Candidate{candidate, candidate})
+	var appErr *Error
+	if !errors.As(err, &appErr) || appErr.Code != "INSTANCE_CREATE_UNCERTAIN" {
+		t.Fatalf("create: %v", err)
+	}
+	if len(resource.createRequests) != 1 || len(resource.groupsDeleted) > 0 || !hasPendingRecords(command.Paths.StateDir) {
+		t.Fatal("expected one request with pending state and security group retained")
+	}
+}
+
+func TestUpUsesPlannedCandidates(t *testing.T) {
+	resource := &fakeResource{}
+	command := commandContext{Options: defaultOptions(), Paths: mustResolveTestPaths(t), Resource: resource}
+	command.Options.SSHSource, command.Options.NoProxy = "203.0.113.10", true
+	candidates := []cloud.Candidate{{Region: "ap-guangzhou", Zone: "a", InstanceType: "small", ImageID: "img-test"}}
+	if _, err := command.upWithCandidates(candidates); err != nil {
+		t.Fatal(err)
+	}
+	if len(resource.createRequests) != 1 || resource.createRequests[0].InstanceType != "small" {
+		t.Fatal("expected one request with the planned instance type")
+	}
+}
+
 func TestCreateInstanceStopsAfterUncertainRecovery(t *testing.T) {
+	synctest.Test(t, testUncertainRecovery)
+}
+
+func testUncertainRecovery(t *testing.T) {
 	resource := &fakeResource{
 		createErr: errors.New("响应丢失"),
 		findErrs:  []error{errors.New("标签查询失败")},
@@ -757,6 +880,10 @@ func TestCreateInstanceStopsAfterUncertainRecovery(t *testing.T) {
 }
 
 func TestCreateInstanceContinuesAfterDefiniteCreateError(t *testing.T) {
+	synctest.Test(t, testDefiniteCreateError)
+}
+
+func testDefiniteCreateError(t *testing.T) {
 	resource := &fakeResource{
 		createErr: &tcerr.TencentCloudSDKError{
 			Code:    "ResourceInsufficient",
@@ -780,35 +907,16 @@ func TestCreateInstanceContinuesAfterDefiniteCreateError(t *testing.T) {
 	if len(resource.createRequests) != 2 {
 		t.Fatalf("创建请求次数 = %d，期望 2", len(resource.createRequests))
 	}
-}
-
-func TestCreateInstanceCleansSecurityGroupFromFailedRegion(t *testing.T) {
-	resource := &fakeResource{
-		createErr: &tcerr.TencentCloudSDKError{
-			Code:    "ResourceInsufficient",
-			Message: "库存不足",
-		},
-	}
-	command := commandContext{
-		Options:  commandOptions{Name: "tct", SSHUser: "ubuntu", SSHPort: 22, SSHSource: "203.0.113.10"},
-		Paths:    mustResolveTestPaths(t),
-		Resource: resource,
-	}
-	candidates := []cloud.Candidate{
-		{Region: "ap-guangzhou", Zone: "ap-guangzhou-3", InstanceType: "S5.MEDIUM4", ImageID: "img-a", Arch: "x86_64"},
-		{Region: "ap-shanghai", Zone: "ap-shanghai-2", InstanceType: "S5.MEDIUM4", ImageID: "img-b", Arch: "x86_64"},
-	}
-	_, err := command.createInstance(context.Background(), candidates)
-	appErr, ok := err.(*Error)
-	if !ok || appErr.Code != "INSTANCE_CREATE_FAILED" {
-		t.Fatalf("错误 = %#v，期望 INSTANCE_CREATE_FAILED", err)
-	}
 	if len(resource.groupsDeleted) != 2 {
 		t.Fatalf("删除的安全组 = %#v，期望两个候选地域的安全组", resource.groupsDeleted)
 	}
 }
 
 func TestUpCleansSecurityGroupsFromFailedCandidate(t *testing.T) {
+	synctest.Test(t, testFailedCandidateCleanup)
+}
+
+func testFailedCandidateCleanup(t *testing.T) {
 	filePaths := mustResolveTestPaths(t)
 	resource := &fakeResource{
 		createErr: &tcerr.TencentCloudSDKError{
@@ -1037,6 +1145,10 @@ func TestUpReconcilesPendingRunBeforeCreating(t *testing.T) {
 }
 
 func TestReconcilePendingRunWaitsForInstance(t *testing.T) {
+	synctest.Test(t, testDelayedInstance)
+}
+
+func testDelayedInstance(t *testing.T) {
 	resource := &fakeResource{
 		findResults: [][]cloud.RemoteInstance{
 			nil,
@@ -1083,6 +1195,142 @@ func TestReconcilePendingRunIgnoresTerminatedInstance(t *testing.T) {
 	}
 	if found || instanceID != "" {
 		t.Fatalf("已终止实例被当成待确认实例：%q, %v", instanceID, found)
+	}
+}
+
+func TestTerminateRejectsUnmanagedInstance(t *testing.T) {
+	filePaths := mustResolveTestPaths(t)
+	resource := &fakeResource{
+		described: []*cloud.RemoteInstance{{
+			ID:        "ins-unmanaged",
+			State:     "RUNNING",
+			Name:      "someone-elses-server",
+			ManagedBy: "",
+		}},
+	}
+	command := commandContext{
+		Options: commandOptions{
+			Region:     "ap-guangzhou",
+			InstanceID: "ins-unmanaged",
+			Confirm:    true,
+		},
+		Paths:    filePaths,
+		Resource: resource,
+	}
+	_, err := command.terminate()
+	if err == nil {
+		t.Fatal("未托管实例被 terminate 接受")
+	}
+	appErr, ok := err.(*Error)
+	if !ok || appErr.Code != "INSTANCE_NOT_MANAGED" {
+		t.Fatalf("错误 = %#v", err)
+	}
+	if resource.terminateCalls != 0 {
+		t.Fatalf("未托管实例被终止 %d 次", resource.terminateCalls)
+	}
+}
+
+func TestTerminateCleansLocalStateForReclaimedInstance(t *testing.T) {
+	filePaths := mustResolveTestPaths(t)
+	state := &machineState{
+		InstanceID:         "ins-reclaimed",
+		Region:             "ap-guangzhou",
+		SecurityGroup:      "sg-reclaimed",
+		SecurityGroupOwned: true,
+	}
+	if err := saveMachineState(filePaths.StateFile, state); err != nil {
+		t.Fatal(err)
+	}
+	resource := &fakeResource{describeErr: cloud.ErrInstanceNotFound}
+	command := commandContext{
+		Options: commandOptions{
+			Region:     state.Region,
+			InstanceID: state.InstanceID,
+			Confirm:    true,
+		},
+		Paths:    filePaths,
+		Resource: resource,
+	}
+	result, err := command.terminate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := result.(map[string]any)
+	if !boolValue(data["terminated"]) || !boolValue(data["already_gone"]) {
+		t.Fatalf("terminate 结果 = %#v", data)
+	}
+	if len(resource.groupsDeleted) != 1 || resource.groupsDeleted[0] != state.SecurityGroup {
+		t.Fatalf("删除的安全组 = %#v", resource.groupsDeleted)
+	}
+	if fileExists(filePaths.StateFile) {
+		t.Fatal("实例已回收时 state.json 仍然存在")
+	}
+}
+
+func TestTerminateReleasesOnlyMatchingLocalState(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		region string
+		retain bool
+	}{
+		{"matching region", "ap-guangzhou", false},
+		{"different region", "ap-shanghai", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			checkTerminateLocalState(t, test.region, test.retain)
+		})
+	}
+}
+
+func checkTerminateLocalState(t *testing.T, region string, retain bool) {
+	t.Helper()
+	filePaths := mustResolveTestPaths(t)
+	state := &machineState{
+		InstanceID:         "ins-managed",
+		Region:             "ap-guangzhou",
+		SecurityGroup:      "sg-managed",
+		SecurityGroupOwned: true,
+	}
+	if err := saveMachineState(filePaths.StateFile, state); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveProxyState(filePaths.ProxyStatus, proxyState{State: "stopped"}); err != nil {
+		t.Fatal(err)
+	}
+	resource := &fakeResource{
+		described: []*cloud.RemoteInstance{{
+			ID:        state.InstanceID,
+			State:     "RUNNING",
+			Name:      "tct-managed",
+			ManagedBy: "tct",
+			Tags:      map[string]string{"ManagedBy": "tct"},
+		}},
+	}
+	command := commandContext{
+		Options: commandOptions{
+			Region:     region,
+			InstanceID: state.InstanceID,
+			Confirm:    true,
+		},
+		Paths:    filePaths,
+		Resource: resource,
+	}
+	result, err := command.terminate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := result.(map[string]any)
+	if !boolValue(data["terminated"]) {
+		t.Fatalf("terminate 结果 = %#v", data)
+	}
+	if retain && len(resource.groupsDeleted) != 0 ||
+		!retain && (len(resource.groupsDeleted) != 1 || resource.groupsDeleted[0] != state.SecurityGroup) {
+		t.Fatalf("删除的安全组 = %#v", resource.groupsDeleted)
+	}
+	for _, path := range []string{filePaths.StateFile, filePaths.ProxyStatus} {
+		if exists := fileExists(path); exists != retain {
+			t.Fatalf("%s 存在 = %t，期望 %t", path, exists, retain)
+		}
 	}
 }
 
@@ -1155,11 +1403,12 @@ func TestReusableKeepsInstanceForUnknownCloudState(t *testing.T) {
 
 func TestStatusUsesCloudAndProxyState(t *testing.T) {
 	tests := []struct {
-		name    string
-		remote  *cloud.RemoteInstance
-		proxy   proxyState
-		active  bool
-		present any
+		name        string
+		remote      *cloud.RemoteInstance
+		describeErr error
+		proxy       proxyState
+		active      bool
+		present     any
 	}{
 		{
 			name:    "running proxy and instance",
@@ -1169,10 +1418,18 @@ func TestStatusUsesCloudAndProxyState(t *testing.T) {
 			present: true,
 		},
 		{
-			name:    "instance missing",
-			proxy:   proxyState{State: "running", PID: os.Getpid(), RunID: "run"},
-			active:  false,
-			present: false,
+			name:        "instance missing",
+			describeErr: cloud.ErrInstanceNotFound,
+			proxy:       proxyState{State: "running", PID: os.Getpid(), RunID: "run"},
+			active:      false,
+			present:     false,
+		},
+		{
+			name:        "instance query unclear",
+			describeErr: errors.New("无法连接到腾讯云"),
+			proxy:       proxyState{State: "running", PID: os.Getpid(), RunID: "run"},
+			active:      false,
+			present:     nil,
 		},
 		{
 			name:   "proxy belongs to another instance",
@@ -1198,6 +1455,9 @@ func TestStatusUsesCloudAndProxyState(t *testing.T) {
 			resource := &fakeResource{}
 			if test.remote != nil {
 				resource.described = []*cloud.RemoteInstance{test.remote}
+			}
+			if test.describeErr != nil {
+				resource.describeErr = test.describeErr
 			}
 			command := commandContext{Paths: filePaths, Resource: resource}
 			result, err := command.status()
