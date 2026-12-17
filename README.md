@@ -71,7 +71,7 @@ Release 提供四个二进制：
 shasum -a 256 -c tct_darwin_arm64.sha256
 ```
 
-Linux 上用 `sha256sum -c tct_linux_amd64.sha256`。
+Linux 上用 `sha256sum -c tct_linux_amd64.sha256`。Release 资产同时附带 `LICENSE` 和 `THIRD_PARTY_NOTICES.md`。
 
 macOS 会给下载的二进制加上 quarantine 属性，首次运行被 Gatekeeper 拦截时执行 `xattr -d com.apple.quarantine /usr/local/bin/tct`。Linux 直接运行上面的 `chmod` 和 `mv`。
 

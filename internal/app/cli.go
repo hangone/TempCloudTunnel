@@ -14,7 +14,7 @@ import (
 	"golang.org/x/term"
 )
 
-const version = "0.3.0"
+var version = "0.3.0"
 
 func Run(args []string, stdout, stderr io.Writer) int {
 	if len(args) > 0 && args[0] == "__proxy" {

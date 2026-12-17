@@ -6,10 +6,26 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Check formatting
+        run: test -z "$(gofmt -l cmd internal)"
+      - name: Test
+        run: go test ./...
+      - name: Vet
+        run: go vet ./...
+
   release:
+    needs: verify
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -34,8 +50,9 @@ jobs:
           GOARCH: ${{ matrix.goarch }}
           CGO_ENABLED: "0"
         run: |
+          version="${GITHUB_REF_NAME#v}"
           output="tct_${GOOS}_${GOARCH}"
-          go build -trimpath -ldflags="-s -w" -o "${output}" ./cmd/tct
+          go build -trimpath -ldflags="-s -w -X github.com/hangone/TempCloudTunnel/internal/app.version=${version}" -o "${output}" ./cmd/tct
           sha256sum "${output}" > "${output}.sha256"
       - uses: actions/upload-artifact@v4
         with:
@@ -48,16 +65,25 @@ jobs:
   publish:
     needs: release
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
+      - name: Verify checksums
+        run: cd dist && sha256sum -c *.sha256
+      - name: Verify Linux binary version
+        run: |
+          chmod +x dist/tct_linux_amd64
+          test "$(./dist/tct_linux_amd64 --version)" = "tct ${GITHUB_REF_NAME#v}"
       - uses: softprops/action-gh-release@v2
         with:
           files: |
             dist/*
             LICENSE
             THIRD_PARTY_NOTICES.md
+          fail_on_unmatched_files: true
           generate_release_notes: true
