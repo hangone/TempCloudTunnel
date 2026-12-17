@@ -25,9 +25,9 @@ import (
 	"encoding/json"
 )
 
-// Content 表示一条消息内容。Type 为 text 时使用 Text 字段，资源内容使用 MIMEType 与 URI。
+// Content 表示一条消息内容。Type 为 text 时使用 Text 字段，资源内容使用 URI、MIMEType 与 Text。
 type Content struct {
-	Type     string `json:"type"`
+	Type     string `json:"type,omitempty"`
 	Text     string `json:"text,omitempty"`
 	MIMEType string `json:"mimeType,omitempty"`
 	URI      string `json:"uri,omitempty"`

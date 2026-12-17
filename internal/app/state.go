@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"time"
 )
 
 const stateVersion = 1
@@ -29,6 +30,10 @@ type pendingRun struct {
 	SSHSource          string  `json:"ssh_source,omitempty"`
 	Password           string  `json:"password"`
 	CreatedAt          string  `json:"created_at"`
+	TTL                string  `json:"ttl,omitempty"`
+	ExpiresAt          string  `json:"expires_at,omitempty"`
+	ListenHost         string  `json:"listen_host,omitempty"`
+	ListenPort         int     `json:"listen_port,omitempty"`
 }
 
 type machineState struct {
@@ -133,7 +138,9 @@ func loadPendingRuns(stateDir string) ([]pendingRun, error) {
 
 func savePendingRun(stateDir string, record pendingRun) error {
 	record.Version = stateVersion
-	record.CreatedAt = now()
+	if record.CreatedAt == "" {
+		record.CreatedAt = now()
+	}
 	return writePrivateJSON(pendingRunPath(stateDir, record.RunID), record)
 }
 
@@ -161,6 +168,11 @@ func loadMachineState(path string) (*machineState, error) {
 		)
 	}
 	state.machineState.Version = *state.Version
+	if state.ExpiresAt != "" {
+		if _, err := time.Parse(time.RFC3339, state.ExpiresAt); err != nil {
+			return nil, fail("STATE_INVALID", "状态文件中的 expires_at 无效：%s", state.ExpiresAt)
+		}
+	}
 	return &state.machineState, nil
 }
 

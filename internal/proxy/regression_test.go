@@ -310,9 +310,16 @@ func TestTunnelFailureReplyMapping(t *testing.T) {
 		err      error
 		expected byte
 	}{
-		{name: "deadline", err: context.DeadlineExceeded, expected: 6},
+		{name: "deadline", err: context.DeadlineExceeded, expected: 4},
 		{name: "canceled", err: context.Canceled, expected: 1},
 		{name: "dns", err: &net.DNSError{Name: "example.invalid", IsNotFound: true}, expected: 4},
+		{name: "dns timeout", err: &net.DNSError{Name: "example.invalid", IsTimeout: true}, expected: 4},
+		{name: "network timeout", err: os.ErrDeadlineExceeded, expected: 4},
+		{
+			name:     "operation timeout",
+			err:      &net.OpError{Op: "dial", Net: "tcp", Err: os.ErrDeadlineExceeded},
+			expected: 4,
+		},
 		{
 			name:     "connection refused",
 			err:      &net.OpError{Op: "dial", Net: "tcp", Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)},
@@ -336,6 +343,11 @@ func TestTunnelFailureReplyMapping(t *testing.T) {
 		{
 			name:     "ssh resource shortage",
 			err:      &ssh.OpenChannelError{Reason: ssh.ResourceShortage, Message: "资源不足"},
+			expected: 1,
+		},
+		{
+			name:     "ssh unknown channel type",
+			err:      &ssh.OpenChannelError{Reason: ssh.UnknownChannelType, Message: "未知通道"},
 			expected: 1,
 		},
 		{name: "unknown", err: errors.New("其它错误"), expected: 1},

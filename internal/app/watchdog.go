@@ -26,19 +26,17 @@ func startWatchdog(filePaths paths, expiresAt, credentialPath string) error {
 	if expiresAt == "" {
 		return nil
 	}
-	if credentialPath != "" {
-		absolute, err := filepath.Abs(credentialPath)
-		if err != nil {
-			return fmt.Errorf("无法解析凭据文件路径：%w", err)
-		}
-		credentialPath = absolute
-	}
+	credentialPath = resolveWatchdogCredentialPath(credentialPath)
 	existing := readWatchdogRecord(filePaths.WatchdogPID)
-	if existing.PID > 0 && processAlive(existing.PID) {
+	if existing.PID > 0 && verifyWatchdogProcess(existing, filePaths) {
 		if existing.ExpiresAt == expiresAt && existing.Credential == credentialPath {
 			return nil
 		}
-		terminateWatchdog(filePaths)
+		if err := terminateWatchdog(filePaths); err != nil {
+			return err
+		}
+	} else if existing.PID > 0 {
+		_ = removeIfExists(filePaths.WatchdogPID)
 	}
 	token, err := newRunID()
 	if err != nil {
@@ -70,11 +68,76 @@ func startWatchdog(filePaths paths, expiresAt, credentialPath string) error {
 		return err
 	}
 	content := fmt.Sprintf("%d\n%s\n%s\n%s\n", command.Process.Pid, expiresAt, token, credentialPath)
-	if err := os.WriteFile(filePaths.WatchdogPID, []byte(content), 0o600); err != nil {
+	if err := writePrivateText(filePaths.WatchdogPID, content); err != nil {
 		_ = command.Process.Kill()
+		_ = command.Wait()
 		return fmt.Errorf("写入 watchdog PID 失败：%w", err)
 	}
-	return command.Process.Release()
+	go command.Wait()
+	return nil
+}
+
+func resolveWatchdogCredentialPath(explicit string) string {
+	if strings.TrimSpace(explicit) != "" {
+		if absolute, err := expandPath(strings.TrimSpace(explicit)); err == nil {
+			return absolute
+		}
+		return explicit
+	}
+	if strings.TrimSpace(os.Getenv("TENCENTCLOUD_SECRET_ID")) != "" &&
+		strings.TrimSpace(os.Getenv("TENCENTCLOUD_SECRET_KEY")) != "" {
+		return ""
+	}
+	candidates, _, err := credentialSearch("")
+	if err != nil {
+		return ""
+	}
+	for _, candidate := range candidates {
+		info, statErr := os.Lstat(candidate.Path)
+		if statErr == nil && info.Mode().IsRegular() {
+			if absolute, absErr := filepath.Abs(candidate.Path); absErr == nil {
+				return absolute
+			}
+			return candidate.Path
+		}
+	}
+	return ""
+}
+
+func writePrivateText(path, content string) error {
+	directory := filepath.Dir(path)
+	if err := ensureStateDir(directory); err != nil {
+		return err
+	}
+	handle, err := os.CreateTemp(directory, ".watchdog-*.tmp")
+	if err != nil {
+		return err
+	}
+	temporary := handle.Name()
+	remove := true
+	defer func() {
+		_ = handle.Close()
+		if remove {
+			_ = os.Remove(temporary)
+		}
+	}()
+	if err := handle.Chmod(0o600); err != nil {
+		return err
+	}
+	if _, err := handle.WriteString(content); err != nil {
+		return err
+	}
+	if err := handle.Sync(); err != nil {
+		return err
+	}
+	if err := handle.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(temporary, path); err != nil {
+		return err
+	}
+	remove = false
+	return syncDirectory(directory)
 }
 
 func runWatchdog(args []string) int {
@@ -127,10 +190,7 @@ func reapExpired(filePaths paths, credentialPath string) error {
 	if credentialErr != nil {
 		return credentialErr
 	}
-	client, clientErr := cloud.NewTencentClient(cloud.Credentials{
-		SecretID:  creds.SecretID,
-		SecretKey: creds.SecretKey,
-	})
+	client, clientErr := cloud.NewTencentClient(cloudCredentials(creds))
 	if clientErr != nil {
 		return clientErr
 	}
@@ -153,7 +213,7 @@ func watchdogStatus(filePaths paths) map[string]any {
 		return map[string]any{"enabled": false}
 	}
 	record := readWatchdogRecord(filePaths.WatchdogPID)
-	if record.PID <= 0 || !processAlive(record.PID) {
+	if record.PID <= 0 || !verifyWatchdogProcess(record, filePaths) {
 		return map[string]any{"enabled": false, "expires_at": state.ExpiresAt}
 	}
 	expiresAt := record.ExpiresAt
@@ -169,6 +229,10 @@ func watchdogStatus(filePaths paths) map[string]any {
 }
 
 func readWatchdogRecord(path string) watchdogRecord {
+	info, statErr := os.Lstat(path)
+	if statErr != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 {
+		return watchdogRecord{}
+	}
 	content, err := os.ReadFile(path)
 	if err != nil {
 		return watchdogRecord{}
@@ -213,29 +277,55 @@ func processAlive(pid int) bool {
 	return false
 }
 
-func terminateWatchdog(filePaths paths) {
-	record := readWatchdogRecord(filePaths.WatchdogPID)
-	if record.PID > 0 && record.PID != os.Getpid() && processAlive(record.PID) {
-		commandLine, err := readProcessCommandLine(record.PID)
-		verified := err == nil &&
-			strings.Contains(commandLine, "__watchdog") &&
-			strings.Contains(commandLine, "--state-dir") &&
-			strings.Contains(commandLine, filePaths.StateDir)
-		if record.Token != "" {
-			verified = verified && strings.Contains(commandLine, record.Token)
-		}
-		if verified {
-			if process, findErr := os.FindProcess(record.PID); findErr == nil {
-				_ = process.Signal(syscall.SIGTERM)
-			}
-		}
+func verifyWatchdogProcess(record watchdogRecord, filePaths paths) bool {
+	if record.PID <= 0 || !processAlive(record.PID) {
+		return false
 	}
-	_ = os.Remove(filePaths.WatchdogPID)
+	commandLine, err := readProcessCommandLine(record.PID)
+	if err != nil {
+		return false
+	}
+	if !strings.Contains(commandLine, "__watchdog") ||
+		!strings.Contains(commandLine, "--state-dir") ||
+		!strings.Contains(commandLine, filePaths.StateDir) {
+		return false
+	}
+	if record.Token != "" && !strings.Contains(commandLine, record.Token) {
+		return false
+	}
+	return true
+}
+
+func terminateWatchdog(filePaths paths) error {
+	record := readWatchdogRecord(filePaths.WatchdogPID)
+	if record.PID <= 0 || record.PID == os.Getpid() {
+		return removeIfExists(filePaths.WatchdogPID)
+	}
+	if !processAlive(record.PID) {
+		return removeIfExists(filePaths.WatchdogPID)
+	}
+	if !verifyWatchdogProcess(record, filePaths) {
+		return removeIfExists(filePaths.WatchdogPID)
+	}
+	process, err := os.FindProcess(record.PID)
+	if err != nil {
+		return err
+	}
+	if err := process.Signal(syscall.SIGTERM); err != nil && !errors.Is(err, os.ErrProcessDone) {
+		return fmt.Errorf("无法停止 watchdog 进程 %d：%w", record.PID, err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if !processAlive(record.PID) {
+			return removeIfExists(filePaths.WatchdogPID)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return fmt.Errorf("watchdog 进程 %d 未在超时内退出", record.PID)
 }
 
 func clearWatchdog(filePaths paths) error {
-	terminateWatchdog(filePaths)
-	return nil
+	return terminateWatchdog(filePaths)
 }
 
 func watchdogOwnsRecord(path string, pid int) bool {

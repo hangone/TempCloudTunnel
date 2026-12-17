@@ -41,14 +41,22 @@
 
 `tct` 写入的文件：
 
+下表按未设置 `XDG_CONFIG_HOME` 和 `XDG_STATE_HOME` 时的默认位置列出；设置环境变量后，配置与凭据位于 `$XDG_CONFIG_HOME/tct/`，状态文件位于 `$XDG_STATE_HOME/tct/`。
+
 | 路径 | 权限 | 内容 |
 | --- | --- | --- |
-| `~/.config/tct/credentials.json` | `0600` | SecretId、SecretKey |
+| `~/.config/tct/` | `0700` | 配置与凭据目录 |
+| `~/.config/tct/credentials.json` | `0600` | SecretId、SecretKey、可选 Token |
 | `~/.config/tct/config.json` | `0600` | 默认参数 |
 | `~/.local/state/tct/` | `0700` | 状态目录 |
 | `~/.local/state/tct/state.json` | `0600` | 实例 IP、密码、代理参数 |
+| `~/.local/state/tct/pending-run-*.json` | `0600` | 创建请求待确认记录，含实例密码 |
+| `~/.local/state/tct/security-group-*.json` | `0600` | 临时安全组的地域和 ID 记录 |
+| `~/.local/state/tct/proxy-status.json` | `0600` | 本地代理进程、监听地址和实例 ID |
+| `~/.local/state/tct/watchdog.pid` | `0600` | TTL watchdog 进程、到期时间和凭据路径 |
 | `~/.local/state/tct/known_hosts` | `0600` | SSH 主机键 |
 | `~/.local/state/tct/proxy.log` | `0600` | 代理日志 |
+| `~/.local/state/tct/proxy.log.1` | `0600` | 轮转后的代理日志 |
 
 检查权限：
 
@@ -62,10 +70,17 @@ ls -l ~/.config/tct ~/.local/state/tct
 ```bash
 chmod 700 ~/.config/tct ~/.local/state/tct
 chmod 600 ~/.config/tct/credentials.json ~/.config/tct/config.json
-chmod 600 ~/.local/state/tct/state.json ~/.local/state/tct/known_hosts
+chmod 600 ~/.local/state/tct/state.json ~/.local/state/tct/known_hosts \
+  ~/.local/state/tct/proxy.log ~/.local/state/tct/proxy.log.1 \
+  ~/.local/state/tct/proxy-status.json ~/.local/state/tct/watchdog.pid
+find ~/.local/state/tct -maxdepth 1 \( -name 'pending-run-*.json' -o -name 'security-group-*.json' \) -exec chmod 600 {} +
 ```
 
-`tct doctor` 会把权限过宽的状态目录标成失败。状态目录权限异常返回 `STATE_DIR_PERMISSIONS_FAILED`（`internal/app/paths.go`），状态文件权限异常返回 `STATE_PERMISSIONS_INSECURE`（`internal/app/state.go`）。
+`tct` 在读写配置、凭据和状态前校验目录权限。已有目录权限过宽时，命令直接拒绝并返回对应错误码：配置读写返回 `CONFIG_DIRECTORY_PERMISSIONS`，`init` 写凭据返回 `CREDENTIAL_DIR_PERMISSIONS_FAILED`，加载凭据返回 `CREDENTIAL_DIR_PERMISSIONS`，状态写操作返回 `STATE_DIR_PERMISSIONS_FAILED`。新建目录权限为 `0700`，配置文件、凭据文件和状态文件权限为 `0600`。`tct doctor` 同时把权限过宽或不可写的目录标为失败；权限过宽时 `state_dir` 检查项的 `error` 为「状态目录权限是 XXXX，需要 0700」，运行 `chmod 700` 修正。状态文件权限异常返回 `STATE_PERMISSIONS_INSECURE`。
+
+读取配置文件和凭据文件时要求路径是普通文件。符号链接、目录和特殊文件都会被拒绝：配置路径返回 `CONFIG_FILE_NOT_REGULAR`，凭据路径返回 `CREDENTIAL_FILE_NOT_REGULAR`。
+
+临时凭据的 Token 通过 `--token` 写入 `credentials.json` 的 `Token` 字段，也可以通过 `TENCENTCLOUD_SESSION_TOKEN` 或 `TENCENTCLOUD_TOKEN` 环境变量提供。Token 和 SecretKey 按相同规则保护，不写入日志、终端输出和提交记录。
 
 状态文件里的实例密码只用于 SSH 连接。`tct status`、`tct list`、`tct doctor` 和 `tct tui` 的终端输出不展示密码，`tct tui --json` 返回的面板快照同样不含密码。状态文件继续保存在 `0600` 权限下，读取密码需要直接访问该文件。
 
@@ -85,7 +100,7 @@ cat ~/.local/state/tct/known_hosts
 
 ## 4. 代理只监听回环
 
-`tct` 只在本机提供 SOCKS5，出口流量经 SSH 隧道到实例再转发。代理进程在启动前校验监听地址，非回环地址直接拒绝。
+`tct` 只在本机提供 SOCKS5，出口流量经 SSH 隧道到实例再转发。代理进程在启动前校验监听地址，非回环地址直接拒绝。SOCKS5 监听只支持 TCP CONNECT，默认最多 128 个并发连接，连接空闲 10 分钟后关闭；单方向半关闭时保留另一方向继续传输，直到另一端结束或空闲超时。
 
 保持默认值：
 
@@ -105,11 +120,17 @@ lsof -nP -iTCP:1080 -sTCP:LISTEN
 
 输出中的地址应为 `127.0.0.1:1080` 或 `[::1]:1080`。
 
-`tct env` 生成 `ALL_PROXY`、`HTTP_PROXY`、`HTTPS_PROXY`、`NO_PROXY` 及其小写形式共八个变量，代理变量都是 `socks5h://` 值，指向同一个回环端口，同时清除继承来的 `SOCKS5_PROXY`。把代理变量改成 `http://` 不会让代理多开一个端口，只会让客户端发 HTTP `CONNECT` 并被断开。
+`tct env` 生成 `ALL_PROXY`、`HTTP_PROXY`、`HTTPS_PROXY`、`NO_PROXY` 及其小写形式共八个变量，代理变量都是 `socks5h://` 值，指向同一个回环端口，同时清除继承来的 `SOCKS5_PROXY`：sh、bash、zsh 使用 `unset SOCKS5_PROXY`，fish 使用 `set -e SOCKS5_PROXY`，PowerShell 和 pwsh 使用 `Remove-Item Env:SOCKS5_PROXY -ErrorAction SilentlyContinue`。把代理变量改成 `http://` 不会让代理多开一个端口，只会让客户端发 HTTP `CONNECT` 并被断开。
+
+自动创建的安全组带 `ManagedBy=tct`、`Purpose=socks5` 和 `TCTRunID` 标签，出站规则端口为 `all`。云侧安全组默认对 `0.0.0.0/0` 开放 SSH 端口，任何公网地址都能连接该端口。需要限制来源时传 `--ssh-source` 指定本机公网 IPv4 或 CIDR，传 `--ssh-source auto` 让工具自动查询本机公网 IPv4。
+
+macOS 上未传 `--ssh-bind-address` 时，`tct` 自动从 `en0`、`en1` 通过 `ipconfig getifaddr` 选择非回环 IPv4 作为 SSH 出站绑定，显式参数优先。切换 Wi-Fi 或网卡地址变化后运行 `tct restart` 更新绑定。这个绑定避免系统路由选中 `utun0` 导致 SSH 握手超时。
 
 ## 5. 共享机器风险
 
 同一台机器上的其他用户可以读取你的进程命令行和部分环境变量。
+
+Linux 上代理校验每个 TCP 连接的对端 UID 与当前进程一致，拒绝其他 UID 的连接。macOS 内核对 TCP 套接字不提供对端凭证，代理依赖回环监听隔离本机其他用户；非 TCP 连接放行。
 
 降低风险的做法：
 
@@ -141,6 +162,8 @@ tct reap
 tct terminate --region ap-guangzhou --instance-id ins-xxxxxxxx --yes
 ```
 
+`tct terminate` 始终要求实例带 `ManagedBy=tct` 标签，本地状态匹配也照样校验，缺少标签时返回 `INSTANCE_NOT_MANAGED`。云端终止接口返回 `Pending` 时，工具每 2 秒重试，直到成功或 2 到 4 分钟超时；云端状态为 `TERMINATED`、`TERMINATING` 或查询不到时，终止请求按成功处理。实例开启销毁保护时返回 `INSTANCE_PROTECTED`。
+
 ## 7. 日志脱敏
 
 `proxy.log` 记录 SSH 和代理事件。日志不写 SecretKey，不写实例密码。
@@ -159,7 +182,7 @@ tct logs --lines 50
 
 终端默认输出服务人类阅读，数据来源与 JSON 相同。状态面板和表格渲染实例字段时只取 ID、名称、地域、IP、机型和价格，密码留在状态文件里。
 
-`tct tui` 是交互式控制面板，显示环境、凭据状态、实例、代理、SOCKS URL、到期时间和快捷键动作。面板不显示 SecretKey，也不显示实例密码。`tct tui --json` 返回同一份数据的结构化快照，字段包括 `ready`、`hints`、`actions` 和 `status`，`status` 里的 `instance`、`proxy`、`cloud`、`socks_url`、`watchdog` 与 `tct status --json` 的 `data` 同构，同样不含密码。
+`tct tui` 是交互式控制面板，显示环境、凭据状态、实例、代理、SOCKS URL、到期时间和快捷键动作。面板不显示 SecretKey，也不显示实例密码。`tct tui --json` 返回同一份数据的结构化快照，包含 `ready`、`hints`、`status`、`config_path`、`state_dir`、`credentials` 和 `actions` 七个字段；`data.ready` 等同于 `data.status.active`，`status` 里的 `instance`、`proxy`、`cloud`、`socks_url`、`watchdog` 与 `tct status --json` 的 `data` 同构，同样不含密码。
 
 输出模式按优先级决定：`--json` 或 `--text`、`--output auto|text|json`、配置文件 `output`、内置 `auto`。`auto` 在终端输出中文表格和面板，在管道或文件里输出 JSON。
 
@@ -169,7 +192,7 @@ tct logs --lines 50
 
 ## 9. 不要提交 .tct
 
-项目级凭据目录是当前工作目录下的 `.tct/`。把它加入忽略列表：
+项目级凭据目录是当前工作目录下的 `.tct/`。项目级 `.tct/credentials.json` 默认关闭，不在凭据搜索范围内；设置 `TCT_ALLOW_PROJECT_CREDENTIALS=1`（也接受 `true`、`yes`、`on`）后才会读取该文件，未设置且文件存在时，凭据缺失错误在 `project_file` 字段给出路径。把 `.tct/` 加入忽略列表：
 
 ```bash
 printf '\n.tct/\n' >> .gitignore
@@ -192,7 +215,7 @@ Agent 和 MCP 进程继承启动用户的权限，能创建和销毁实例。
 - 给 Agent 使用的密钥单独创建，并且只授予最小权限策略。
 - 在 Agent 的 system prompt 中强制 `--ttl` 和结束时 `down`。
 - MCP 客户端里限制可调用的工具，保留 `plan`、`status`、`down`，按需开放 `up`。
-- 不把 `state.json` 或凭据文件作为资源暴露给模型。
+- 不把 `state.json` 原文或凭据文件暴露给模型；MCP 的 `tct://state` 只返回 `instanceViewOf` 生成的脱敏实例视图，不含密码字段。
 
 ## 11. 回收与残留
 
@@ -210,7 +233,7 @@ tct down
 ## 12. 安全检查清单
 
 - 子账号只绑定最小权限策略。
-- 凭据文件权限 `0600`，状态目录权限 `0700`。
+- 配置目录、凭据目录和状态目录权限 `0700`，配置文件、凭据文件和状态文件权限 `0600`；已有过宽目录先执行 `chmod 700`。
 - 代理监听 `127.0.0.1`。
 - 每次 `up` 都显式传 `--ttl`。不传 `--ttl` 的实例不会自动过期。
 - 任务结束执行 `down`。

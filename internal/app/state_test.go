@@ -46,7 +46,7 @@ func TestSaveMachineStateUsesPrivatePermissions(t *testing.T) {
 	}
 }
 
-func TestSaveMachineStateRepairsInsecurePermissions(t *testing.T) {
+func TestSaveMachineStateRejectsInsecureDirectory(t *testing.T) {
 	stateDir := t.TempDir()
 	if err := os.Chmod(stateDir, 0o750); err != nil {
 		t.Fatal(err)
@@ -54,11 +54,9 @@ func TestSaveMachineStateRepairsInsecurePermissions(t *testing.T) {
 	stateFile := filepath.Join(stateDir, "state.json")
 	writeStateFixture(t, stateFile, "{}", 0o644)
 
-	if err := saveMachineState(stateFile, &machineState{InstanceID: "ins-repaired", Region: "ap-beijing"}); err != nil {
-		t.Fatal(err)
-	}
+	err := saveMachineState(stateFile, &machineState{InstanceID: "ins-repaired", Region: "ap-beijing"})
+	assertAppError(t, err, "STATE_DIR_PERMISSIONS_FAILED")
 	assertPermission(t, stateDir, 0o750)
-	assertPermission(t, stateFile, 0o600)
 }
 
 func TestLoadMachineStateRejectsCorruptJSON(t *testing.T) {

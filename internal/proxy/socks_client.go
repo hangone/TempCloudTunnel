@@ -68,7 +68,9 @@ func (d SOCKS5Dialer) DialContext(ctx context.Context, network, address string) 
 	}
 	_ = connection.SetDeadline(deadline)
 	stopWatch := make(chan struct{})
+	watchDone := make(chan struct{})
 	go func() {
+		defer close(watchDone)
 		select {
 		case <-ctx.Done():
 			_ = connection.Close()
@@ -77,6 +79,7 @@ func (d SOCKS5Dialer) DialContext(ctx context.Context, network, address string) 
 	}()
 	handshakeErr := socks5Handshake(connection, host, port)
 	close(stopWatch)
+	<-watchDone
 	if handshakeErr != nil {
 		_ = connection.Close()
 		if ctx.Err() != nil {

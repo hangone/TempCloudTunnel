@@ -9,16 +9,20 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+
+	"github.com/hangone/TempCloudTunnel/internal/cloud"
 )
 
 type credentials struct {
 	SecretID  string
 	SecretKey string
+	Token     string
 }
 
 type storedCredentials struct {
 	SecretID  string `json:"SecretId"`
 	SecretKey string `json:"SecretKey"`
+	Token     string `json:"Token,omitempty"`
 }
 
 const allowProjectCredentialEnv = "TCT_ALLOW_PROJECT_CREDENTIALS"
@@ -31,8 +35,12 @@ type credentialCandidate struct {
 func loadCredentials(explicit string) (credentials, error) {
 	secretID := strings.TrimSpace(os.Getenv("TENCENTCLOUD_SECRET_ID"))
 	secretKey := strings.TrimSpace(os.Getenv("TENCENTCLOUD_SECRET_KEY"))
+	token := strings.TrimSpace(os.Getenv("TENCENTCLOUD_SESSION_TOKEN"))
+	if token == "" {
+		token = strings.TrimSpace(os.Getenv("TENCENTCLOUD_TOKEN"))
+	}
 	if secretID != "" && secretKey != "" {
-		return credentials{SecretID: secretID, SecretKey: secretKey}, nil
+		return credentials{SecretID: secretID, SecretKey: secretKey, Token: token}, nil
 	}
 
 	candidates, projectFile, err := credentialSearch(explicit)
@@ -59,6 +67,16 @@ func loadCredentials(explicit string) (credentials, error) {
 				candidate.Path,
 			)
 		}
+		directory := filepath.Dir(candidate.Path)
+		if dirInfo, dirErr := os.Stat(directory); dirErr == nil && runtime.GOOS != "windows" && dirInfo.Mode().Perm()&0o077 != 0 {
+			return credentials{}, fail(
+				"CREDENTIAL_DIR_PERMISSIONS",
+				"腾讯云凭据目录 %s 的权限是 %04o，组和其他用户可访问，请运行 chmod 700 %s 修正。",
+				directory,
+				dirInfo.Mode().Perm(),
+				directory,
+			)
+		}
 		content, readErr := os.ReadFile(candidate.Path)
 		if readErr != nil {
 			return credentials{}, fail("CREDENTIAL_FILE_UNREADABLE", "无法读取腾讯云凭据文件 %s：%v", candidate.Path, readErr)
@@ -69,10 +87,11 @@ func loadCredentials(explicit string) (credentials, error) {
 		}
 		stored.SecretID = strings.TrimSpace(stored.SecretID)
 		stored.SecretKey = strings.TrimSpace(stored.SecretKey)
+		stored.Token = strings.TrimSpace(stored.Token)
 		if stored.SecretID == "" || stored.SecretKey == "" {
 			return credentials{}, fail("CREDENTIAL_FIELDS_MISSING", "凭据文件需要包含非空的 SecretId 和 SecretKey：%s", candidate.Path)
 		}
-		return credentials{SecretID: stored.SecretID, SecretKey: stored.SecretKey}, nil
+		return credentials{SecretID: stored.SecretID, SecretKey: stored.SecretKey, Token: stored.Token}, nil
 	}
 
 	shown := make([]string, 0, len(candidates))
@@ -81,7 +100,7 @@ func loadCredentials(explicit string) (credentials, error) {
 	}
 	message := "未找到腾讯云凭据。"
 	details := map[string]any{
-		"environment":               []string{"TENCENTCLOUD_SECRET_ID", "TENCENTCLOUD_SECRET_KEY"},
+		"environment":               []string{"TENCENTCLOUD_SECRET_ID", "TENCENTCLOUD_SECRET_KEY", "TENCENTCLOUD_SESSION_TOKEN"},
 		"searched_files":            shown,
 		"allow_project_credentials": projectCredentialsAllowed(),
 	}
@@ -94,6 +113,10 @@ func loadCredentials(explicit string) (credentials, error) {
 		message,
 		details,
 	)
+}
+
+func cloudCredentials(creds credentials) cloud.Credentials {
+	return cloud.Credentials{SecretID: creds.SecretID, SecretKey: creds.SecretKey, Token: creds.Token}
 }
 
 // credentialSearch 返回按优先级排列的候选凭据文件。当前工作目录下的

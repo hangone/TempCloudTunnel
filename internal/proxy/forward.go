@@ -8,17 +8,19 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 type ForwardOptions struct {
-	ListenHost string
-	ListenPort int
-	TargetHost string
-	TargetPort int
-	Tunnel     TunnelFactory
-	MaxConns   int
-	OnReady    func(net.Addr)
-	OnDone     func(error)
+	ListenHost  string
+	ListenPort  int
+	TargetHost  string
+	TargetPort  int
+	Tunnel      TunnelFactory
+	MaxConns    int
+	IdleTimeout time.Duration
+	OnReady     func(net.Addr)
+	OnDone      func(error)
 }
 
 const defaultForwardMaxConns = 128
@@ -53,6 +55,10 @@ func ServeForward(ctx context.Context, options ForwardOptions) (returnErr error)
 	maxConns := options.MaxConns
 	if maxConns <= 0 {
 		maxConns = defaultForwardMaxConns
+	}
+	idleTimeout := options.IdleTimeout
+	if idleTimeout <= 0 {
+		idleTimeout = defaultIdleTimeout
 	}
 	slots := make(chan struct{}, maxConns)
 
@@ -140,12 +146,12 @@ func ServeForward(ctx context.Context, options ForwardOptions) (returnErr error)
 		go func() {
 			defer func() { <-slots }()
 			defer unregisterConnection(connection)
-			serveForwardConnection(ctx, connection, targetHost, options.TargetPort, options.Tunnel)
+			serveForwardConnection(ctx, connection, targetHost, options.TargetPort, options.Tunnel, idleTimeout)
 		}()
 	}
 }
 
-func serveForwardConnection(ctx context.Context, client net.Conn, host string, port int, tunnel TunnelFactory) {
+func serveForwardConnection(ctx context.Context, client net.Conn, host string, port int, tunnel TunnelFactory, idleTimeout time.Duration) {
 	defer client.Close()
 	connectCtx, cancelConnect := context.WithTimeout(ctx, ConnectTimeout)
 	remote, err := tunnel(connectCtx, host, strconv.Itoa(port))
@@ -154,5 +160,5 @@ func serveForwardConnection(ctx context.Context, client net.Conn, host string, p
 		return
 	}
 	defer remote.Close()
-	_ = relayContext(ctx, client, remote)
+	_ = relayContextWithIdleTimeout(ctx, client, remote, idleTimeout)
 }

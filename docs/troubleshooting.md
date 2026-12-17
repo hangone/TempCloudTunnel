@@ -15,6 +15,8 @@ tct tui
 
 `doctor` 返回逐项检查结果，`status` 显示本地代理和云端实例是否一致，`tui` 把两者和常用动作放在同一屏。多数问题在这几步就能看出来。
 
+`doctor` 按 `go`、`platform`、`config_dir`、`config_file`、`state_dir`、`credentials`、`cloud_client`、`credentials_online`、`proxy_status`、`default_port` 的顺序返回检查项，`credentials_online` 在凭据可用且未传 `--offline` 时返回，`config_file` 缺失时使用默认配置并写入 `warning`。
+
 查看错误详情：
 
 ```bash
@@ -22,7 +24,7 @@ tct status --text
 tct doctor --text
 ```
 
-失败时终端输出「出错了」「你可以试试」「错误码」三段，最后一行是错误码。需要完整 JSON 时加 `--json`。
+失败时终端依次输出「出错了」「下一步」「错误码」，之后可能追加远端执行或清理详情。错误码位于详情之前，需要完整结构时加 `--json`。
 
 输出模式按优先级决定：`--json` 或 `--text`、`--output auto|text|json`、配置文件 `output`、内置 `auto`。`auto` 在终端输出中文表格和状态面板，在管道或文件里输出 JSON。
 
@@ -30,7 +32,7 @@ tct doctor --text
 
 错误码：`CREDENTIALS_MISSING`。
 
-症状：启动任何云命令都失败，`details.searched_files` 列出检查过的路径。
+症状：需要云端资源的命令失败，`details.searched_files` 列出检查过的路径。`list` 和 `doctor` 仍返回成功结果并带 `credentials_error`。`status` 有本地实例记录时仍返回成功结果，保留本地快照，`cloud.state` 为 `UNKNOWN`，并带 `credentials_error`；本地没有实例记录时返回空快照，`cloud.state` 和 `cloud.present` 为 `null`，`cloud.reclaimed` 为 `false`，响应不带 `credentials_error`。
 
 原因：环境变量没有设置，配置文件也不存在。
 
@@ -51,11 +53,14 @@ tct init --secret-id AKIDxxxxxxxxxxxxxxxx --secret-key xxxxxxxxxxxxxxxx --non-in
 ```bash
 export TENCENTCLOUD_SECRET_ID=AKIDxxxxxxxxxxxxxxxx
 export TENCENTCLOUD_SECRET_KEY=xxxxxxxxxxxxxxxx
+export TENCENTCLOUD_SESSION_TOKEN=xxxxxxxxxxxxxxxx
 ```
+
+`TENCENTCLOUD_SESSION_TOKEN` 只在临时凭据场景设置。
 
 ## 3. 权限不足
 
-错误码：`REGION_SCAN_FAILED`、`INSTANCE_CREATE_FAILED`、`SECURITY_GROUP_DELETE_FAILED`，`details` 里带腾讯云 API 的 `UnauthorizedOperation` 或 `AuthFailure`。
+错误码：`REGION_SCAN_FAILED`、`INSTANCE_CREATE_FAILED`、`SECURITY_GROUP_DELETE_FAILED`，`details` 里带腾讯云 API 的 `UnauthorizedOperation` 或 `AuthFailure`。权限不足导致单地域查询失败时，该地域错误写入 `details.query_errors`，条目错误码为 `REGION_SCAN_FAILED`；全部地域无候选时，`plan` 顶层返回 `NO_SELLABLE_CANDIDATE`；`up` 扫描候选时要求结果完整，部分地域失败返回 `REGION_SCAN_INCOMPLETE`；顶层 `REGION_SCAN_FAILED` 对应整体扫描失败、没有可扫描地域或扫描上下文取消。
 
 症状：查询地域成功，查询机型或创建实例失败。
 
@@ -189,9 +194,9 @@ ls -la ~/.local/state/tct
 
 错误码：`PROXY_START_FAILED`。
 
-症状：`up` 创建实例后代理启动失败，`up` 会尝试清理新实例。
+症状：`up` 创建实例后代理启动失败或 SSH 在等待窗口内未就绪，`up` 保留实例并返回错误。
 
-原因：1080 端口被其他程序占用。
+原因：1080 端口被其他程序占用，或实例 sshd 初始化超过等待窗口。
 
 修复：换端口或释放端口。
 
@@ -200,7 +205,7 @@ lsof -nP -iTCP:1080 -sTCP:LISTEN
 tct up --listen-port 7891
 ```
 
-通过 MCP 调用 `up` 时同样传 `listen_port`，或者在 `config.json` 里修改 `listen_port`，让工具默认使用空闲端口。已经创建的实例用 `tct restart --listen-port 7891` 换端口。
+通过 MCP 调用 `up` 时同样传 `listen_port`，或者在 `config.json` 里修改 `listen_port`，让工具默认使用空闲端口。已经创建的实例用 `tct restart --listen-port 7891` 换端口。需要清理时运行 `tct down`。
 
 ## 10. SSH 主机键不匹配
 
@@ -224,7 +229,7 @@ tct restart
 
 ## 11. 实例被回收
 
-错误码：无。`status` 返回 `cloud.reclaimed: true` 和 `cloud.state: NOT_FOUND`。
+错误码：无。`status` 查到云端实例状态为 `NOT_FOUND`、`TERMINATED` 或 `LAUNCH_FAILED` 时返回 `cloud.present: false` 和 `cloud.reclaimed: true`，`cloud.state` 为对应状态，查询不到实例时为 `NOT_FOUND`；查到实例且状态为其他值时返回 `cloud.present: true` 和 `cloud.reclaimed: false`。
 
 症状：代理断开，`tct logs` 显示 SSH 连接关闭。
 
@@ -243,7 +248,13 @@ tct up --ttl 1h
 
 症状：`status` 里 `proxy.state` 是 `failed` 或 `stopped`，`last_error` 有具体原因。
 
-原因：端口占用、SSH 不通、状态目录权限错误。
+原因：端口占用、SSH 不通、SSH 就绪超过等待窗口、状态目录权限错误。
+
+`up` 和 `tct exec` 在 `--wait-timeout`（默认 `12m`）内每 3 秒重试 SSH 连接，每次重试写入 `proxy.log`。等待超时后实例保留，修复网络或端口后用 `tct restart` 重试。
+
+目录权限过宽时，配置读写返回 `CONFIG_DIRECTORY_PERMISSIONS`，`init` 写凭据返回 `CREDENTIAL_DIR_PERMISSIONS_FAILED`，加载凭据返回 `CREDENTIAL_DIR_PERMISSIONS`，状态写操作返回 `STATE_DIR_PERMISSIONS_FAILED`；运行 `chmod 700` 修正对应目录。
+
+需要代理的 `tct check` 发现代理未运行时返回 `PROXY_NOT_RUNNING`，按提示运行 `tct up` 或 `tct restart`。
 
 修复：按顺序检查。
 
@@ -260,6 +271,21 @@ tct restart
 tct down
 tct up --ttl 1h
 ```
+
+### macOS utun0 导致 SSH 超时
+
+症状：macOS 上连接实例时返回 `SSH_CONNECT_FAILED`，`proxy.log` 出现 `Connection timed out during banner exchange`。
+
+原因：系统路由经过 `utun0` 时，SSH 出站连接无法到达实例。
+
+修复：显式绑定 Wi-Fi 网卡地址。`tct` 在 macOS 上未传 `--ssh-bind-address` 时已经自动从 `en0`、`en1` 选择非回环 IPv4，显式参数优先：
+
+```bash
+tct up --ssh-bind-address $(ipconfig getifaddr en0)
+tct restart --ssh-bind-address $(ipconfig getifaddr en0)
+```
+
+切换 Wi-Fi 或网卡地址变化后，运行 `tct restart` 更新绑定。
 
 ## 13. 客户端连不上代理
 
@@ -310,8 +336,10 @@ tct logs --lines 50 --text
 ```bash
 which tct
 tct doctor
-printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"manual","version":"1"}}}' | tct mcp
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"manual","version":"1"}}}' | tct mcp
 ```
+
+服务支持协议版本 `2024-11-05`、`2025-03-26`、`2025-06-18`、`2025-11-25`，客户端传入受支持版本时回显该版本；未提供版本或传入其他版本时返回 `2025-11-25`。`tools/list` 返回 15 个工具。
 
 客户端配置改用绝对路径：
 
@@ -327,7 +355,9 @@ args = ["mcp", "--state-dir", "/Users/you/.local/state/tct"]
 
 症状：实例创建后在时限内没就绪，或远端命令超时。
 
-原因：地域负载高、镜像初始化慢、命令耗时超过限制。
+原因：地域负载高、镜像初始化慢、SSH 就绪超过等待窗口、命令耗时超过限制。
+
+`--wait-timeout` 覆盖实例创建、公网 IP 获取、SSH 就绪和代理启动。等待超时且实例处于非终态时，实例保留并带 `details.instance_preserved: true`，用 `tct status` 查看云端状态，`tct restart` 重试启动代理，`tct down` 清理资源；实例处于 `LAUNCH_FAILED`、`TERMINATED` 或云端不存在时自动清理实例和安全组，清理失败带 `details.cleanup_error`。
 
 修复：放宽超时。
 
@@ -336,7 +366,7 @@ tct up --wait-timeout 20m
 tct exec --timeout 10m -- apt-get update
 ```
 
-`tct exec --timeout 30s` 超时后返回 `REMOTE_COMMAND_TIMEOUT`，远端进程可能仍在运行。需要长期运行的任务用 `nohup` 放到后台：
+`tct exec --timeout 30s` 超时后返回 `REMOTE_COMMAND_TIMEOUT`，响应带 `timed_out: true`，`stdout`、`stderr`、`duration_seconds`、`exit_code`、`instance_id`、`ssh_host`、`ssh_user` 和 `command` 保留超时前的状态，文本模式同样展示这部分内容；加 `--stream` 时输出已实时写入终端，详情中的 `stdout` 和 `stderr` 为空。远端进程可能仍在运行。需要长期运行的任务用 `nohup` 放到后台：
 
 ```bash
 tct exec -- bash -lc 'nohup long-job > /tmp/job.log 2>&1 &'
@@ -396,7 +426,7 @@ tct status --output text
 
 症状：运行 `tct tui` 后立即退出，或提示 `INTERACTIVE_TERMINAL_REQUIRED`。
 
-原因一：stdin 不是终端。在脚本、CI、`cron`、通过管道或 `ssh` 未分配 TTY 时运行，都会触发这个错误。
+原因一：stdin 或 stdout 不是终端。在脚本、CI、`cron`、stdout 通过管道或文件重定向，以及 `ssh` 未分配 TTY 时运行，都会触发这个错误。
 
 修复：改在交互式终端运行，或改用下面两条命令。
 
@@ -405,7 +435,7 @@ tct status
 tct tui --json
 ```
 
-`tct status` 输出一次中文状态面板，`tct tui --json` 返回面板状态快照，字段包括 `ready`、`hints`、`actions` 和 `status`。Agent 和脚本用 `--json` 版本，读取 `status.instance`、`status.proxy`、`status.cloud`、`status.socks_url`、`status.watchdog`。
+`tct status` 输出一次中文状态面板，`tct tui --json` 返回面板状态快照，包含 `ready`、`hints`、`status`、`config_path`、`state_dir`、`credentials` 和 `actions` 七个字段；`data.ready` 等同于 `data.status.active`，表示当前实例可用且代理运行中。Agent 和脚本用 `--json` 版本，读取 `data.status` 中的 `instance`、`proxy`、`cloud`、`socks_url` 和 `watchdog`。
 
 原因二：远端 `ssh` 会话没有分配伪终端。
 
@@ -435,3 +465,22 @@ tct list
 ```
 
 删除 SecretId、SecretKey、实例密码和公网 IP 后再粘贴。
+
+## 20. 实例保护与快速开始失败
+
+错误码：`INSTANCE_NOT_MANAGED`、`INSTANCE_PROTECTED`、`INSTANCE_RESTRICTED`、`INSTANCE_OPERATION_FAILED`、`QUICKSTART_FAILED`。
+
+`INSTANCE_NOT_MANAGED` 表示目标实例没有 `ManagedBy=tct` 标签。`tct terminate` 始终校验这个标签，本地状态匹配也照样校验，缺少标签时直接拒绝终止。
+
+`INSTANCE_PROTECTED` 表示实例开启了销毁保护。`down` 和 `terminate` 会保留状态并拒绝终止。在腾讯云控制台关闭销毁保护，或等保护过期后重试：
+
+```bash
+tct down
+tct terminate --region ap-guangzhou --instance-id ins-xxxxxxxx --yes
+```
+
+`TerminateInstance` 返回 `Pending` 时，工具每 2 秒重试，直到成功或 2 到 4 分钟超时。云端状态为 `TERMINATED`、`TERMINATING` 或查询不到时，终止请求按成功处理；`WaitForTerminated` 以查询不到、`TERMINATED` 或 `LAUNCH_FAILED` 确认终止完成。
+
+`INSTANCE_RESTRICTED` 表示实例处于受限状态，`INSTANCE_OPERATION_FAILED` 表示实例最近一次操作失败。查看腾讯云控制台的实例状态和操作记录，处理完成后重试 `tct up`。
+
+`QUICKSTART_FAILED` 表示 `quickstart --yes` 的某个步骤失败，已经创建的实例保留。读取 `error.details.steps` 中失败的步骤，按该步骤对应的错误码单独处理，或运行 `tct down` 清理资源。

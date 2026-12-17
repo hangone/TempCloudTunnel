@@ -11,17 +11,25 @@ const (
 	SpotChargeType  = "SPOTPAID"
 )
 
-// ErrInstanceNotFound 表示腾讯云明确返回实例不存在。
+// ErrInstanceNotFound 表示腾讯云明确返回实例不存在，或成功响应中没有目标实例。
 var ErrInstanceNotFound = errors.New("腾讯云实例不存在")
 
-// ErrInstanceUnconfirmed 表示腾讯云成功响应但没有返回目标实例的记录，实例状态无法确认。
-// 该错误与 ErrInstanceNotFound 分开：后者是云 API 明确报告实例不存在，
-// 前者只是这次查询没有结果，调用方必须保留本地状态并重新核对。
+// ErrInstanceUnconfirmed 表示响应异常或解析失败，实例状态无法确认。
 var ErrInstanceUnconfirmed = errors.New("腾讯云实例状态无法确认")
+
+// ErrInstanceProtected 表示实例开启了销毁保护，无法通过 API 终止。
+var ErrInstanceProtected = errors.New("腾讯云实例开启了销毁保护")
+
+// ErrInstanceTerminationPending 表示实例仍处于创建中，终止请求需要稍后重试。
+var ErrInstanceTerminationPending = errors.New("腾讯云实例正在创建，终止请求待重试")
+
+// ErrSecurityGroupInUse 表示安全组仍被其他资源使用，可以稍后重试删除。
+var ErrSecurityGroupInUse = errors.New("腾讯云安全组正在使用")
 
 type Credentials struct {
 	SecretID  string
 	SecretKey string
+	Token     string
 }
 
 type Candidate struct {
@@ -39,13 +47,22 @@ type Candidate struct {
 }
 
 type RemoteInstance struct {
-	ID        string            `json:"id"`
-	State     string            `json:"state"`
-	IP        string            `json:"ip,omitempty"`
-	Name      string            `json:"name,omitempty"`
-	RunID     string            `json:"run_id,omitempty"`
-	Tags      map[string]string `json:"tags,omitempty"`
-	ManagedBy string            `json:"managed_by,omitempty"`
+	ID                    string            `json:"id"`
+	State                 string            `json:"state"`
+	IP                    string            `json:"ip,omitempty"`
+	Name                  string            `json:"name,omitempty"`
+	Zone                  string            `json:"zone,omitempty"`
+	InstanceType          string            `json:"instance_type,omitempty"`
+	InstanceChargeType    string            `json:"instance_charge_type,omitempty"`
+	RestrictState         string            `json:"restrict_state,omitempty"`
+	SecurityGroupIds      []string          `json:"security_group_ids,omitempty"`
+	DisableApiTermination bool              `json:"disable_api_termination,omitempty"`
+	LatestOperation       string            `json:"latest_operation,omitempty"`
+	LatestOperationState  string            `json:"latest_operation_state,omitempty"`
+	IPv6Addresses         []string          `json:"ipv6_addresses,omitempty"`
+	RunID                 string            `json:"run_id,omitempty"`
+	Tags                  map[string]string `json:"tags,omitempty"`
+	ManagedBy             string            `json:"managed_by,omitempty"`
 }
 
 type CreateRequest struct {
@@ -70,7 +87,7 @@ type ResourceAPI interface {
 	DescribeInstance(context.Context, string, string) (*RemoteInstance, error)
 	FindInstancesByRunID(context.Context, string, string) ([]RemoteInstance, error)
 	ListInstances(context.Context, string) ([]RemoteInstance, error)
-	CreateSecurityGroup(context.Context, string, string, string, int) (string, error)
+	CreateSecurityGroup(context.Context, string, string, string, int, string) (string, error)
 	DeleteSecurityGroup(context.Context, string, string) error
 	CreateInstance(context.Context, string, CreateRequest) (string, error)
 	WaitForInstanceIP(context.Context, string, string, func(string)) (RemoteInstance, error)

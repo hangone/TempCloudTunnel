@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"os"
@@ -16,6 +17,8 @@ func isolateCredentials(t *testing.T) string {
 	t.Helper()
 	t.Setenv("TENCENTCLOUD_SECRET_ID", "")
 	t.Setenv("TENCENTCLOUD_SECRET_KEY", "")
+	t.Setenv("TENCENTCLOUD_SESSION_TOKEN", "")
+	t.Setenv("TENCENTCLOUD_TOKEN", "")
 	t.Setenv("TCT_CRED", "")
 	t.Setenv(allowProjectCredentialEnv, "")
 	root := t.TempDir()
@@ -50,12 +53,94 @@ func TestLoadCredentialsAcceptsPrivateFile(t *testing.T) {
 	}
 }
 
+func TestLoadCredentialsReadsTokenFromFileAndEnvironment(t *testing.T) {
+	root := isolateCredentials(t)
+	path := filepath.Join(root, "credentials.json")
+	if err := os.WriteFile(path, []byte(`{"SecretId":"id-file","SecretKey":"key-file","Token":"token-file"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	creds, err := loadCredentials(path)
+	if err != nil {
+		t.Fatalf("加载文件凭据失败：%v", err)
+	}
+	if creds.Token != "token-file" {
+		t.Fatalf("文件 Token = %q", creds.Token)
+	}
+
+	t.Setenv("TENCENTCLOUD_SECRET_ID", "id-env")
+	t.Setenv("TENCENTCLOUD_SECRET_KEY", "key-env")
+	t.Setenv("TENCENTCLOUD_SESSION_TOKEN", "token-env")
+	creds, err = loadCredentials(path)
+	if err != nil {
+		t.Fatalf("加载环境凭据失败：%v", err)
+	}
+	if creds.SecretID != "id-env" || creds.Token != "token-env" {
+		t.Fatalf("环境凭据 = %+v", creds)
+	}
+
+	t.Setenv("TENCENTCLOUD_SESSION_TOKEN", "")
+	t.Setenv("TENCENTCLOUD_TOKEN", "token-alias")
+	creds, err = loadCredentials(path)
+	if err != nil {
+		t.Fatalf("加载别名 Token 失败：%v", err)
+	}
+	if creds.Token != "token-alias" {
+		t.Fatalf("别名 Token = %q", creds.Token)
+	}
+}
+
+func TestInitWritesTokenToCredentialFile(t *testing.T) {
+	root := isolateCredentials(t)
+	credentialPath := filepath.Join(root, "credentials.json")
+	t.Setenv("TCT_CONFIG", filepath.Join(root, "config", "config.json"))
+	t.Setenv("TCT_CRED", credentialPath)
+	command := commandContext{
+		Command: "init",
+		Options: commandOptions{
+			InitSecretID:    "id-token",
+			InitSecretKey:   "key-token",
+			InitToken:       "token-init",
+			InitSkipVerify:  true,
+			InitNonInteract: true,
+		},
+		Paths: mustResolveTestPaths(t),
+	}
+	if _, err := command.init(); err != nil {
+		t.Fatalf("init 失败：%v", err)
+	}
+	creds, err := loadCredentials(credentialPath)
+	if err != nil {
+		t.Fatalf("读取写入的凭据失败：%v", err)
+	}
+	if creds.SecretID != "id-token" || creds.SecretKey != "key-token" || creds.Token != "token-init" {
+		t.Fatalf("写入凭据 = %+v", creds)
+	}
+}
+
 func TestLoadCredentialsRejectsLoosePermissions(t *testing.T) {
 	root := isolateCredentials(t)
 	path := filepath.Join(root, "credentials.json")
 	writeCredentialFile(t, path, 0o644)
 	_, err := loadCredentials(path)
 	requireAppCode(t, err, "CREDENTIAL_FILE_PERMISSIONS")
+}
+
+func TestLoadCredentialsRejectsLooseDirectoryPermissions(t *testing.T) {
+	root := isolateCredentials(t)
+	shared := filepath.Join(root, "shared")
+	if err := os.MkdirAll(shared, 0o700); err != nil {
+		t.Fatalf("创建目录失败：%v", err)
+	}
+	if err := os.Chmod(shared, 0o755); err != nil {
+		t.Fatalf("设置目录权限失败：%v", err)
+	}
+	path := filepath.Join(shared, "credentials.json")
+	writeCredentialFile(t, path, 0o600)
+	_, err := loadCredentials(path)
+	requireAppCode(t, err, "CREDENTIAL_DIR_PERMISSIONS")
 }
 
 func TestLoadCredentialsRejectsSymlink(t *testing.T) {
@@ -205,7 +290,7 @@ func TestConfigErrorCarriesHint(t *testing.T) {
 	}
 }
 
-func TestInitKeepsExistingCredentialDirectoryPermissions(t *testing.T) {
+func TestInitRejectsExistingCredentialDirectoryWithLoosePermissions(t *testing.T) {
 	root := isolateCredentials(t)
 	shared := filepath.Join(root, "shared")
 	if err := os.MkdirAll(shared, 0o755); err != nil {
@@ -218,12 +303,18 @@ func TestInitKeepsExistingCredentialDirectoryPermissions(t *testing.T) {
 	t.Setenv("TCT_CONFIG", filepath.Join(root, "config", "config.json"))
 	t.Setenv("TCT_CRED", credentialPath)
 
-	code := Run([]string{"init", "--non-interactive", "--skip-verify", "--secret-id", "AKIDtest", "--secret-key", "secret"}, io.Discard, io.Discard)
-	if code != 0 {
-		t.Fatalf("tct init 退出码 = %d", code)
+	var stdout, stderr bytes.Buffer
+	code := Run([]string{"init", "--non-interactive", "--skip-verify", "--secret-id", "AKIDtest", "--secret-key", "secret"}, &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("tct init 退出码 = %d，stdout = %s，stderr = %s", code, stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "CREDENTIAL_DIR_PERMISSIONS_FAILED") {
+		t.Fatalf("tct init 错误码不符：stdout = %s", stdout.String())
 	}
 	assertPermission(t, shared, 0o755)
-	assertPermission(t, credentialPath, 0o600)
+	if _, err := os.Stat(credentialPath); !os.IsNotExist(err) {
+		t.Fatalf("凭据文件已创建：%v", err)
+	}
 }
 
 func TestInitTightensNewCredentialDirectory(t *testing.T) {

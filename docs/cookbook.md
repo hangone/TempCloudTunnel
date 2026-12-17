@@ -155,11 +155,17 @@ docker pull ubuntu:24.04
 
 镜像实际由守护进程拉取。Docker Desktop 的代理设置和 Linux 上的 `dockerd` 配置都只接受 `http://` 或 `https://` 代理地址，填 `socks5h://` 不会生效。`tct` 只提供 SOCKS5，所以守护进程拉镜像需要在本机加一层 SOCKS 到 HTTP CONNECT 的转换，把转换层的地址填进 Docker 代理设置。
 
-构建阶段在容器内下载依赖，用构建参数传入代理，地址指向宿主机。`tct` 默认只监听 `127.0.0.1`，先在宿主机把 1080 转发到容器可访问的地址，例如 `socat TCP-LISTEN:18080,bind=0.0.0.0,fork TCP:127.0.0.1:1080`，再把构建参数改为 `socks5h://host.docker.internal:18080`。
+构建阶段在容器内下载依赖，用构建参数传入代理，地址指向宿主机。`tct` 默认只监听 `127.0.0.1`，先在宿主机把 SOCKS5 端口转发到容器可访问的局域网地址。把 `192.168.1.10` 替换为宿主机局域网 IPv4，macOS 可以用 `ipconfig getifaddr en0` 查询：
+
+```bash
+socat TCP-LISTEN:18080,bind=192.168.1.10,fork TCP:127.0.0.1:1080
+```
+
+`socat` 转发层无认证，绑定具体局域网地址后，用防火墙限制只允许需要的容器网段或主机访问 18080 端口。再把构建参数设为 `socks5h://host.docker.internal:18080`：
 
 ```bash
 docker build \
-  --build-arg ALL_PROXY=socks5h://host.docker.internal:1080 \
+  --build-arg ALL_PROXY=socks5h://host.docker.internal:18080 \
   -t demo .
 ```
 
@@ -173,10 +179,10 @@ ENV ALL_PROXY=$ALL_PROXY
 在容器里访问代理，使用宿主地址：
 
 ```bash
-docker run --rm -e ALL_PROXY=socks5h://host.docker.internal:1080 curlimages/curl https://api.ipify.org
+docker run --rm -e ALL_PROXY=socks5h://host.docker.internal:18080 curlimages/curl https://api.ipify.org
 ```
 
-`host.docker.internal` 在 Docker Desktop 上可用。Linux 上改用 `--add-host=host.docker.internal:host-gateway`，并确认代理监听的回环地址能从容器网络访问，`tct` 默认只监听回环地址，需要在宿主机另做转发。
+`host.docker.internal` 在 Docker Desktop 上可用。Linux 上改用 `--add-host=host.docker.internal:host-gateway`，同时确认 18080 端口允许容器网段访问，并把代理地址中的 `host.docker.internal` 替换为容器可达的宿主机局域网 IPv4。`tct` 默认只监听回环地址，需要在宿主机另做转发。
 
 ## 6. 远程开发
 
@@ -206,13 +212,7 @@ tct down
 
 ## 7. scp 传文件
 
-先读实例的 IP 和 SSH 端口：
-
-```bash
-tct status
-```
-
-文本输出里「实例」一行包含公网 IP，SSH 端口默认 22。需要脚本同时取 IP 和端口时读 JSON：
+先读实例的 IP 和 SSH 端口。文本模式的 `tct status` 显示公网 IP，SSH 端口默认 22。需要脚本同时读取 IP 和端口时使用 JSON：
 
 ```bash
 tct status --json | jq -r '.data.instance.ip, .data.instance.ssh_port'
@@ -248,7 +248,7 @@ unset SSHPASS
 sshpass -e scp -o UserKnownHostsFile=~/.local/state/tct/known_hosts ./file ubuntu@203.0.113.10:/tmp/
 ```
 
-`203.0.113.10` 和 `22` 换成 `tct status` 显示的实例 IP 和 SSH 端口。换过 `--state-dir` 时，把 `~/.local/state/tct` 换成实际目录。
+`203.0.113.10` 和 `22` 换成 `tct status --json` 返回的 `data.instance.ip` 和 `data.instance.ssh_port`。换过 `--state-dir` 时，把 `~/.local/state/tct` 换成实际目录。
 
 ## 8. 多终端复用
 
@@ -302,7 +302,7 @@ tct reap
 
 `tct reap` 只读状态目录里的 `state.json`。它检查这一个实例的 `expires_at`，到期就执行 `down`，没有到期时间就跳过。它不扫描云端其他实例。云端存在但本地没有记录的实例用 `tct list` 找出来，再执行 `tct terminate`。
 
-注意 cron 的环境里没有交互式 shell 的变量，凭据需要写在 `~/.config/tct/credentials.json`。
+注意 cron 的环境里没有交互式 shell 的变量，凭据需要写在 `$XDG_CONFIG_HOME/tct/credentials.json`（未设置 `XDG_CONFIG_HOME` 时为 `~/.config/tct/credentials.json`）。
 
 ## 10. CI 中使用
 

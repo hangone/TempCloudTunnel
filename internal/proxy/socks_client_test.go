@@ -154,16 +154,19 @@ func TestSOCKS5DialerEncodesTargetAndRelays(t *testing.T) {
 func TestSOCKS5DialerEncodesIPv4AndIPv6(t *testing.T) {
 	tests := []struct {
 		name     string
+		network  string
 		address  string
 		expected []byte
 	}{
 		{
 			name:     "ipv4",
+			network:  "tcp4",
 			address:  "192.0.2.10:80",
 			expected: []byte{5, 1, 0, 1, 192, 0, 2, 10, 0, 80},
 		},
 		{
 			name:     "ipv6",
+			network:  "tcp6",
 			address:  "[2001:db8::1]:53",
 			expected: []byte{5, 1, 0, 4, 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 53},
 		},
@@ -178,7 +181,7 @@ func TestSOCKS5DialerEncodesIPv4AndIPv6(t *testing.T) {
 				writeSOCKS5Reply(connection, 0)
 			})
 			dialer := SOCKS5Dialer{ProxyAddress: address, Timeout: 2 * time.Second}
-			connection, err := dialer.DialContext(context.Background(), "tcp4", test.address)
+			connection, err := dialer.DialContext(context.Background(), test.network, test.address)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -257,14 +260,15 @@ func TestSOCKS5DialerRejectsBadHandshake(t *testing.T) {
 }
 
 func TestSOCKS5DialerContextCancellation(t *testing.T) {
-	accepted := make(chan struct{}, 1)
+	handshake := make(chan struct{})
 	_, address := startMiniSOCKS5Server(t, func(connection net.Conn) {
-		accepted <- struct{}{}
 		readSOCKS5Handshake(t, connection)
+		close(handshake)
 		buffer := make([]byte, 1)
 		_, _ = connection.Read(buffer)
 	})
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	dialer := SOCKS5Dialer{ProxyAddress: address, Timeout: 5 * time.Second}
 	done := make(chan error, 1)
 	go func() {
@@ -272,9 +276,9 @@ func TestSOCKS5DialerContextCancellation(t *testing.T) {
 		done <- err
 	}()
 	select {
-	case <-accepted:
+	case <-handshake:
 	case <-time.After(2 * time.Second):
-		t.Fatal("代理没有收到连接")
+		t.Fatal("等待代理接收握手超时")
 	}
 	cancel()
 	select {

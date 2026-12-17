@@ -20,7 +20,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-BASE_DIR = Path(__file__).resolve().parent
+BASE_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_CRED = str(BASE_DIR / "tcl-temp" / "cred.json")
 DEFAULT_STATE = str(BASE_DIR / "tcl-temp" / "tcl-temp-instance.json")
 INSTANCE_NAME_PREFIX = "tcl-"
@@ -130,6 +130,8 @@ def find_existing(secret_id, secret_key, regions):
             for item in list_instances(cvm):
                 name = item.get("InstanceName") or ""
                 if not name.startswith(INSTANCE_NAME_PREFIX):
+                    continue
+                if item.get("InstanceState") != "RUNNING":
                     continue
                 found.append(
                     {

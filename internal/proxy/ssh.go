@@ -23,7 +23,90 @@ import (
 const (
 	SSHKeepaliveInterval = 30 * time.Second
 	SSHKeepaliveTimeout  = 90 * time.Second
+	SSHRetryInterval     = 3 * time.Second
 )
+
+// ErrSSHPermanent 表示修改配置或凭据后才能解决的 SSH 错误。
+var ErrSSHPermanent = errors.New("SSH 永久错误")
+
+type permanentSSHError struct{ err error }
+
+func (failure *permanentSSHError) Error() string { return failure.err.Error() }
+func (failure *permanentSSHError) Unwrap() error { return failure.err }
+func (failure *permanentSSHError) Is(target error) bool {
+	return target == ErrSSHPermanent
+}
+
+func permanentSSH(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &permanentSSHError{err: err}
+}
+
+// SSHDialRetryable 判断 SSH 连接错误能否通过等待云主机启动后重试恢复。
+func SSHDialRetryable(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if errors.Is(err, ErrSSHPermanent) {
+		return false
+	}
+	message := strings.ToLower(err.Error())
+	return !strings.Contains(message, "unable to authenticate")
+}
+
+func retrySSHConnect(ctx context.Context, interval time.Duration, onRetry func(error), attempt func() error) error {
+	if interval <= 0 {
+		interval = SSHRetryInterval
+	}
+	timeoutError := func(last error) error {
+		if last == nil {
+			return fmt.Errorf("等待 SSH 就绪超时：%w", ctx.Err())
+		}
+		return fmt.Errorf("等待 SSH 就绪超时：%w，最后错误：%v", ctx.Err(), last)
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				return timeoutError(nil)
+			}
+			return err
+		}
+		err := attempt()
+		if err == nil {
+			return nil
+		}
+		if errors.Is(err, ErrSSHPermanent) {
+			return err
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			if errors.Is(ctxErr, context.DeadlineExceeded) {
+				return timeoutError(err)
+			}
+			return ctxErr
+		}
+		if !SSHDialRetryable(err) {
+			return err
+		}
+		if onRetry != nil {
+			onRetry(err)
+		}
+		timer := time.NewTimer(interval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return timeoutError(err)
+			}
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
 
 type SSHOptions struct {
 	Host              string
@@ -71,7 +154,7 @@ func NewSSHTunnel(options SSHOptions) *SSHTunnel {
 	if options.ConnectTimeout == 0 {
 		options.ConnectTimeout = ConnectTimeout
 	}
-	if options.KeepaliveInterval == 0 {
+	if options.KeepaliveInterval <= 0 {
 		options.KeepaliveInterval = SSHKeepaliveInterval
 	}
 	return &SSHTunnel{
@@ -80,7 +163,40 @@ func NewSSHTunnel(options SSHOptions) *SSHTunnel {
 	}
 }
 
+// NewSSHClientWithRetry 在 SSH 服务尚未就绪时按固定间隔重试，直到连接成功、遇到永久错误或 ctx 结束。
+func NewSSHClientWithRetry(ctx context.Context, options SSHOptions, interval time.Duration, onRetry func(error)) (*ssh.Client, error) {
+	var client *ssh.Client
+	err := retrySSHConnect(ctx, interval, onRetry, func() error {
+		current, connectErr := NewSSHClient(ctx, options)
+		if connectErr == nil {
+			client = current
+		}
+		return connectErr
+	})
+	if err != nil {
+		return nil, err
+	}
+	return client, nil
+}
+
+// StartWithRetry 在云主机刚启动时重试建立 SSH 隧道。
+func (tunnel *SSHTunnel) StartWithRetry(ctx context.Context, interval time.Duration, onRetry func(error)) error {
+	return retrySSHConnect(ctx, interval, onRetry, func() error {
+		return tunnel.Start(ctx)
+	})
+}
+
 func (tunnel *SSHTunnel) Start(ctx context.Context) error {
+	tunnel.mu.Lock()
+	if tunnel.closed {
+		tunnel.mu.Unlock()
+		return permanentSSH(errors.New("SSH 隧道已关闭"))
+	}
+	if tunnel.client != nil {
+		tunnel.mu.Unlock()
+		return permanentSSH(errors.New("SSH 隧道已连接"))
+	}
+	tunnel.mu.Unlock()
 	connection, err := tunnel.connect(ctx)
 	if err != nil {
 		return err
@@ -89,16 +205,26 @@ func (tunnel *SSHTunnel) Start(ctx context.Context) error {
 	if tunnel.closed {
 		tunnel.mu.Unlock()
 		_ = connection.Close()
-		return errors.New("SSH 隧道已关闭")
+		return permanentSSH(errors.New("SSH 隧道已关闭"))
+	}
+	if tunnel.client != nil {
+		tunnel.mu.Unlock()
+		_ = connection.Close()
+		return permanentSSH(errors.New("SSH 隧道已连接"))
 	}
 	tunnel.client = connection
 	tunnel.failed = nil
+	drainFailures(tunnel.keepalive)
 	tunnel.mu.Unlock()
 	go tunnel.watch(connection)
 	return nil
 }
 
 func (tunnel *SSHTunnel) DialContext(ctx context.Context, host, port string) (net.Conn, error) {
+	portValue, err := strconv.Atoi(port)
+	if err != nil || portValue < 1 || portValue > 65535 {
+		return nil, fmt.Errorf("SSH 目标端口 %q 无效", port)
+	}
 	client, err := tunnel.currentClient()
 	if err != nil {
 		if reconnectErr := tunnel.reconnect(ctx); reconnectErr != nil {
@@ -114,13 +240,13 @@ func (tunnel *SSHTunnel) DialContext(ctx context.Context, host, port string) (ne
 		request <-chan *ssh.Request
 		err     error
 	}
-	result := make(chan channelResult)
+	result := make(chan channelResult, 1)
 	abandoned := make(chan struct{})
-	destination := net.JoinHostPort(host, port)
+	destination := net.JoinHostPort(host, strconv.Itoa(portValue))
 	go func() {
 		channel, requests, channelErr := client.OpenChannel(
 			"direct-tcpip",
-			ssh.Marshal(newDirectTCPIPPayload(host, portNumber(port))),
+			ssh.Marshal(newDirectTCPIPPayload(host, uint32(portValue))),
 		)
 		select {
 		case <-abandoned:
@@ -199,14 +325,17 @@ func (connection sshChannelConn) RemoteAddr() net.Addr {
 }
 
 func (connection sshChannelConn) SetDeadline(time.Time) error {
+	// SetDeadline 满足 net.Conn 接口；SSH 通道没有设置截止时间的能力，空闲超时由 relay 层处理。
 	return nil
 }
 
 func (connection sshChannelConn) SetReadDeadline(time.Time) error {
+	// SetReadDeadline 满足 net.Conn 接口；SSH 通道没有设置读截止时间的能力，空闲超时由 relay 层处理。
 	return nil
 }
 
 func (connection sshChannelConn) SetWriteDeadline(time.Time) error {
+	// SetWriteDeadline 满足 net.Conn 接口；SSH 通道没有设置写截止时间的能力，空闲超时由 relay 层处理。
 	return nil
 }
 
@@ -283,6 +412,7 @@ func (tunnel *SSHTunnel) reconnect(ctx context.Context) error {
 			tunnel.mu.Lock()
 			if tunnel.client == existing {
 				tunnel.failed = nil
+				drainFailures(tunnel.keepalive)
 			}
 			tunnel.mu.Unlock()
 			return nil
@@ -310,6 +440,7 @@ func (tunnel *SSHTunnel) reconnect(ctx context.Context) error {
 	}
 	tunnel.client = connection
 	tunnel.failed = nil
+	drainFailures(tunnel.keepalive)
 	tunnel.mu.Unlock()
 	go tunnel.watch(connection)
 	return nil
@@ -317,17 +448,17 @@ func (tunnel *SSHTunnel) reconnect(ctx context.Context) error {
 
 func (tunnel *SSHTunnel) connect(ctx context.Context) (*ssh.Client, error) {
 	if tunnel.options.Password == "" {
-		return nil, errors.New("SSH 密码为空")
+		return nil, permanentSSH(errors.New("SSH 密码为空"))
 	}
 	if tunnel.options.BindAddress != "" {
 		ip := net.ParseIP(tunnel.options.BindAddress)
 		if ip == nil || ip.To4() == nil {
-			return nil, fmt.Errorf("SSH 绑定地址必须是 IPv4：%s", tunnel.options.BindAddress)
+			return nil, permanentSSH(fmt.Errorf("SSH 绑定地址必须是 IPv4：%s", tunnel.options.BindAddress))
 		}
 	}
 	callback, err := hostKeyCallback(tunnel.options)
 	if err != nil {
-		return nil, err
+		return nil, permanentSSH(err)
 	}
 	configuration := &ssh.ClientConfig{
 		User: tunnel.options.User,
@@ -362,7 +493,11 @@ func (tunnel *SSHTunnel) connect(ctx context.Context) (*ssh.Client, error) {
 	close(handshakeDone)
 	if err != nil {
 		_ = connection.Close()
-		return nil, fmt.Errorf("SSH 握手失败 %s：%w", address, err)
+		handshakeErr := fmt.Errorf("SSH 握手失败 %s：%w", address, err)
+		if strings.Contains(strings.ToLower(err.Error()), "unable to authenticate") {
+			return nil, permanentSSH(handshakeErr)
+		}
+		return nil, handshakeErr
 	}
 	if ctx.Err() != nil {
 		_ = clientConnection.Close()
@@ -372,7 +507,11 @@ func (tunnel *SSHTunnel) connect(ctx context.Context) (*ssh.Client, error) {
 }
 
 func (tunnel *SSHTunnel) watch(client *ssh.Client) {
-	ticker := time.NewTicker(tunnel.options.KeepaliveInterval)
+	interval := tunnel.options.KeepaliveInterval
+	if interval <= 0 {
+		interval = SSHKeepaliveInterval
+	}
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for range ticker.C {
 		tunnel.mu.Lock()
@@ -427,6 +566,16 @@ func sendFailure(target chan error, failure error) {
 	}
 }
 
+func drainFailures(target chan error) {
+	for {
+		select {
+		case <-target:
+		default:
+			return
+		}
+	}
+}
+
 func (tunnel *SSHTunnel) Failures() <-chan error {
 	return tunnel.keepalive
 }
@@ -451,12 +600,12 @@ func (tunnel *SSHTunnel) Close() error {
 
 func hostKeyCallback(options SSHOptions) (ssh.HostKeyCallback, error) {
 	if err := ensureKnownHosts(options.KnownHostsFile); err != nil {
-		return nil, err
+		return nil, permanentSSH(err)
 	}
 	return func(hostname string, remote net.Addr, key ssh.PublicKey) error {
 		baseCallback, err := knownhosts.New(options.KnownHostsFile)
 		if err != nil {
-			return fmt.Errorf("无法读取 SSH known_hosts：%w", err)
+			return permanentSSH(fmt.Errorf("无法读取 SSH known_hosts：%w", err))
 		}
 		err = baseCallback(hostname, remote, key)
 		if err == nil {
@@ -464,20 +613,20 @@ func hostKeyCallback(options SSHOptions) (ssh.HostKeyCallback, error) {
 		}
 		var keyError *knownhosts.KeyError
 		if !errors.As(err, &keyError) {
-			return err
+			return permanentSSH(err)
 		}
 		if len(keyError.Want) > 0 {
-			return fmt.Errorf(
+			return permanentSSH(fmt.Errorf(
 				"SSH 主机键不匹配 %s，期望 SHA256:%s，实际 SHA256:%s",
 				hostname,
 				fingerprint(keyError.Want[0].Key),
 				fingerprint(key),
-			)
+			))
 		}
 		if !options.AcceptNewHostKey {
-			return fmt.Errorf("SSH 主机键尚未记录 %s，SHA256:%s", hostname, fingerprint(key))
+			return permanentSSH(fmt.Errorf("SSH 主机键尚未记录 %s，SHA256:%s", hostname, fingerprint(key)))
 		}
-		return appendKnownHost(options.KnownHostsFile, hostname, key)
+		return permanentSSH(appendKnownHost(options.KnownHostsFile, hostname, key))
 	}, nil
 }
 
@@ -532,21 +681,28 @@ func HostKeyFingerprint(path, host string, port int) (string, error) {
 		if len(fields) < 3 {
 			continue
 		}
+		matches := false
 		for _, name := range strings.Split(fields[0], ",") {
-			if name != lookup && name != host {
-				continue
+			if knownhosts.Normalize(name) == lookup {
+				matches = true
+				break
 			}
-			encoded, decodeErr := base64.StdEncoding.DecodeString(fields[2])
-			if decodeErr != nil {
-				continue
-			}
-			sum := sha256.Sum256(encoded)
-			return "SHA256:" + base64.RawStdEncoding.EncodeToString(sum[:]), nil
 		}
+		if !matches {
+			continue
+		}
+		encoded, decodeErr := base64.StdEncoding.DecodeString(fields[2])
+		if decodeErr != nil {
+			continue
+		}
+		sum := sha256.Sum256(encoded)
+		return "SHA256:" + base64.RawStdEncoding.EncodeToString(sum[:]), nil
 	}
 	return "", nil
 }
 
+// DiscoverSSHBindAddress 查找本机用于绑定 SSH 出站连接的非回环 IPv4 地址。
+// 函数调用 ipconfig 依次查询 en0、en1 网卡；查询失败或地址不可用时返回空字符串，调用方沿用系统默认路由。
 func DiscoverSSHBindAddress() string {
 	for _, interfaceName := range []string{"en0", "en1"} {
 		command := exec.Command("ipconfig", "getifaddr", interfaceName)
@@ -578,14 +734,17 @@ func (connection *channelConnection) RemoteAddr() net.Addr {
 }
 
 func (connection *channelConnection) SetDeadline(time.Time) error {
+	// SetDeadline 满足 net.Conn 接口；SSH 通道没有设置截止时间的能力，空闲超时由 relay 层处理。
 	return nil
 }
 
 func (connection *channelConnection) SetReadDeadline(time.Time) error {
+	// SetReadDeadline 满足 net.Conn 接口；SSH 通道没有设置读截止时间的能力，空闲超时由 relay 层处理。
 	return nil
 }
 
 func (connection *channelConnection) SetWriteDeadline(time.Time) error {
+	// SetWriteDeadline 满足 net.Conn 接口；SSH 通道没有设置写截止时间的能力，空闲超时由 relay 层处理。
 	return nil
 }
 

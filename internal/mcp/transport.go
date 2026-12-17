@@ -37,7 +37,7 @@ func (r *messageReader) next() ([]byte, error) {
 			r.br.Discard(1)
 		default:
 			r.detected = true
-			r.header = head[0] != '{' && head[0] != '['
+			r.header = looksLikeHeader(head[0])
 		}
 	}
 	if r.header {
@@ -48,6 +48,21 @@ func (r *messageReader) next() ([]byte, error) {
 		if line = bytes.TrimSpace(line); err != nil || len(line) > 0 {
 			return line, err
 		}
+	}
+}
+
+func looksLikeHeader(head byte) bool {
+	switch {
+	case head == '{' || head == '[' || head == '"' || head == '-':
+		return false
+	case head >= '0' && head <= '9':
+		return false
+	case head == 't' || head == 'f' || head == 'n':
+		return false
+	case head >= 'A' && head <= 'Z', head >= 'a' && head <= 'z':
+		return true
+	default:
+		return false
 	}
 }
 

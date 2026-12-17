@@ -62,7 +62,7 @@ func saveRunningProxyState(path string, state proxyState) error {
 	var existing proxyState
 	if json.Unmarshal(content, &existing) == nil {
 		if existing.State == "stopped" && state.State == "running" ||
-			existing.RunID != "" && existing.RunID != state.RunID {
+			existing.RunID != "" && state.RunID != "" && existing.RunID != state.RunID {
 			return nil
 		}
 	}
@@ -71,7 +71,7 @@ func saveRunningProxyState(path string, state proxyState) error {
 
 func inspectProxy(path string) (proxyState, error) {
 	state, err := loadProxyState(path)
-	if err != nil || state.State != "running" {
+	if err != nil || state.State != "running" && state.State != "starting" {
 		return state, err
 	}
 	if state.PID > 0 && state.RunID != "" {

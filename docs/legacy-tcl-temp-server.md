@@ -1,6 +1,6 @@
 # 开一台腾讯云临时服务器
 
-TCL 原项目是腾讯云竞价实例监听器，仓库地址 `https://github.com/ProbiusOfficial/TCL`。原 `main.py` 是交互式菜单，创建实例后直接开 SSH，不适合 agent 调用。这里用 `./tcl_temp_server.py` 保留它的创建流程，改成一条命令创建、轮询公网 IP、写状态文件，再单独销毁。
+TCL 原项目是腾讯云竞价实例监听器，仓库地址 `https://github.com/ProbiusOfficial/TCL`。原 `main.py` 是交互式菜单，创建实例后直接开 SSH，不适合 agent 调用。这里用 `docs/legacy_tcl_temp_server.py` 保留它的创建流程，改成一条命令创建、轮询公网 IP、写状态文件，再单独销毁。
 
 ## 准备一次
 
@@ -22,20 +22,22 @@ uv pip install --python tcl-temp/venv/bin/python tencentcloud-sdk-python-cvm ten
 
 ## 创建
 
-先查所有可用地域有没有 `tcl-*` 开头的主机，有就复用，没有才创建：
+先查所有可用地域有没有 `RUNNING` 状态的 `tcl-*` 开头主机，有就打印复用信息并退出，没有才创建：
 
 ```bash
-tcl-temp/venv/bin/python tcl-temp/list_all.py | awk '$3 ~ /^tcl-/'
+tcl-temp/venv/bin/python temp/list_all.py | awk '$3 ~ /^tcl-/'
 ```
+
+`temp/list_all.py` 读取同目录的 `temp/cred.json`；`docs/legacy_tcl_temp_server.py` 默认读取 `tcl-temp/cred.json`，两个凭据文件分别保存。
 
 输出 `ERR` 或退出码非 0 表示有地域查询失败，不能当成“没有主机”，禁止继续创建。`create` 自己也会做同样的检查，任何地域查询失败时直接退出。
 
-有 `RUNNING` 的 `tcl-*` 实例就复用：按实例 ID 找对应的 `tcl-temp/instance*.json` 取密码，用 `tcl-temp/known_hosts_<实例ID>` 起 1080 隧道，不执行 `create`。只有一台都没有时才创建，实例名必须以 `tcl-` 开头。
+发现 `RUNNING` 的 `tcl-*` 实例时，脚本打印实例 ID、名称、状态、IP 和地域，随后输出 `reuse` 行并退出，SSH 隧道由后续连接步骤单独建立。`--dry-run` 遇到已有实例时打印列表后继续输出候选和价格。脚本使用单一状态文件 `tcl-temp/tcl-temp-instance.json`，密码保存在该文件。只有所有地域都没有 `RUNNING` 实例时才创建，实例名必须以 `tcl-` 开头。
 
 创建命令（地域、可用区、机型、镜像由脚本自动选）：
 
 ```bash
-tcl-temp/venv/bin/python ./tcl_temp_server.py create \
+tcl-temp/venv/bin/python docs/legacy_tcl_temp_server.py create \
   --cred tcl-temp/cred.json \
   --name tcl-temp
 ```
@@ -45,16 +47,17 @@ tcl-temp/venv/bin/python ./tcl_temp_server.py create \
 `--dry-run` 只查询候选和价格，不创建资源：
 
 ```bash
-tcl-temp/venv/bin/python ./tcl_temp_server.py create \
+tcl-temp/venv/bin/python docs/legacy_tcl_temp_server.py create \
   --dry-run
 ```
 
-脚本做四件事：
+脚本做五件事：
 
-1. 查所有地域的 `tcl-*` 实例；实际创建时有就打印复用信息并退出。
+1. 查所有地域的 `tcl-*` 实例；发现 `RUNNING` 实例时打印信息并退出，`--dry-run` 则继续列出候选。
 2. 取最低价的可售竞价机型，按架构选 Ubuntu 镜像，创建放行 22 端口的安全组，来源默认 `0.0.0.0/0`；`--security-group-id` 可复用已有安全组，需同时给 `--region`。
 3. 用 `SPOTPAID` 创建实例并生成随机密码；某机型创建失败时按价格顺序继续尝试后面的候选，最多 15 个。
-4. 轮询 `DescribeInstances` 拿到公网 IP，把实例 ID、地域、可用区、机型、镜像、小时价、密码和安全组 ID 写到 `tcl-temp/tcl-temp-instance.json`，权限 600。
+4. 轮询 `DescribeInstances` 拿到公网 IP；实例创建成功后等待公网 IP 的时限为 300 秒，超时会终止该实例并退出命令。
+5. 把实例 ID、地域、可用区、机型、镜像、小时价、密码和安全组 ID 写到 `tcl-temp/tcl-temp-instance.json`，权限 600。
 
 创建成功后终端会打印实例 ID、公网 IP、状态文件路径和 SSH 命令。密码只写状态文件：
 
@@ -64,13 +67,13 @@ jq -r '.ip, .password' tcl-temp/tcl-temp-instance.json
 
 ## 连接
 
-密码从状态文件读，用实例专属的 `known_hosts` 记录主机键：
+密码从状态文件读，用状态目录下的 `tcl-temp/known_hosts` 记录主机键：
 
 ```bash
 export SSHPASS="$(jq -r .password tcl-temp/tcl-temp-instance.json)"
 sshpass -e ssh -o PreferredAuthentications=password -o PubkeyAuthentication=no \
   -o StrictHostKeyChecking=accept-new \
-  -o UserKnownHostsFile=tcl-temp/known_hosts_<实例ID> \
+  -o UserKnownHostsFile=tcl-temp/known_hosts \
   ubuntu@<公网 IP>
 ```
 
@@ -85,7 +88,7 @@ export SSHPASS="$(jq -r .password tcl-temp/tcl-temp-instance.json)"
 sshpass -e ssh -b "$(ipconfig getifaddr en0)" -D 127.0.0.1:1080 -N \
   -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
   -o StrictHostKeyChecking=accept-new \
-  -o UserKnownHostsFile=tcl-temp/known_hosts_<实例ID> \
+  -o UserKnownHostsFile=tcl-temp/known_hosts \
   -o PreferredAuthentications=password -o PubkeyAuthentication=no \
   ubuntu@<公网 IP>
 ```
@@ -112,7 +115,7 @@ o2ctl services add tcl-socks <ssh pid>
 确认不再需要后执行：
 
 ```bash
-tcl-temp/venv/bin/python ./tcl_temp_server.py terminate \
+tcl-temp/venv/bin/python docs/legacy_tcl_temp_server.py terminate \
   --cred tcl-temp/cred.json \
   --state tcl-temp/tcl-temp-instance.json
 ```

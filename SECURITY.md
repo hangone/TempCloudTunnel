@@ -16,7 +16,12 @@ TempCloudTunnel 读取腾讯云 API 密钥和实例 SSH 密码。凭据文件权
 - `~/.config/tct/credentials.json`
 - `.tct/credentials.json`
 - `~/.local/state/tct/state.json`
+- `~/.local/state/tct/pending-run-*.json`
+- `~/.local/state/tct/security-group-*.json`
+- `~/.local/state/tct/proxy-status.json`
+- `~/.local/state/tct/watchdog.pid`
 - `~/.local/state/tct/known_hosts`
 - `~/.local/state/tct/*.log`
+- `~/.local/state/tct/*.log.1`
 
 发现密钥泄露时，请立即在腾讯云 CAM 轮换密钥，并检查 CVM、VPC 和安全组的操作记录。

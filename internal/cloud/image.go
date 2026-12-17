@@ -29,7 +29,7 @@ func ChooseImage(images []ImageCandidate) (ImageCandidate, bool) {
 		if image.ID == "" || image.State != "NORMAL" || image.Source != "OFFICIAL" || image.Deprecated {
 			continue
 		}
-		if image.Type != "" && image.Type != "PUBLIC_IMAGE" {
+		if image.Type != "PUBLIC_IMAGE" {
 			continue
 		}
 		match := versionPattern.FindStringSubmatch(image.OSName)
@@ -62,15 +62,15 @@ func ChooseImage(images []ImageCandidate) (ImageCandidate, bool) {
 }
 
 func ImageCompatible(image ImageCandidate, instanceType, architecture string) bool {
-	if image.ID == "" {
+	if image.ID == "" || instanceType == "" {
 		return false
 	}
 	imageArchitecture := NormalizeArch(image.Architecture)
 	instanceArchitecture := NormalizeArch(architecture)
-	if instanceArchitecture != "" && imageArchitecture != "" && imageArchitecture != instanceArchitecture {
+	if imageArchitecture == "" || instanceArchitecture == "" {
 		return false
 	}
-	return instanceType != ""
+	return imageArchitecture == instanceArchitecture
 }
 
 func NormalizeArch(architecture string) string {

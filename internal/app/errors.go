@@ -11,10 +11,15 @@ type Error struct {
 	Details  any
 	Hint     string
 	ExitCode int
+	Cause    error
 }
 
 func (e *Error) Error() string {
 	return e.Message
+}
+
+func (e *Error) Unwrap() error {
+	return e.Cause
 }
 
 func (e *Error) ErrorCode() string {
@@ -40,6 +45,12 @@ func failHint(code, message, hint string) *Error {
 	}
 }
 
+func failCause(code string, cause error, format string, args ...any) *Error {
+	err := fail(code, format, args...)
+	err.Cause = cause
+	return err
+}
+
 var argumentHints = map[string]string{
 	"ARGUMENT_INVALID":               "运行 tct help COMMAND 查看参数。",
 	"BANDWIDTH_INVALID":              "带宽取 1 到 200 Mbps，例如 --bandwidth 10。",
@@ -49,15 +60,15 @@ var argumentHints = map[string]string{
 	"CONFIG_KEY_UNKNOWN":             "运行 tct config show 查看可用键，或 tct help config。",
 	"CONFIG_VALUE_INVALID":           "检查取值格式，运行 tct config show 查看当前配置。",
 	"DURATION_INVALID":               "使用 30s、5m、2h 这类时间写法。",
-	"ENV_SHELL_UNSUPPORTED":          "可用 shell：sh、bash、zsh、fish、powershell。",
+	"ENV_SHELL_UNSUPPORTED":          "可用 shell：sh、bash、zsh、fish、powershell、pwsh。",
 	"GUIDE_TOPIC_UNKNOWN":            "可用教程：" + strings.Join(guideTopics(), "、") + "。",
 	"IMAGE_ID_REQUIRES_REGION":       "同时提供 --region，例如 --region ap-guangzhou --image-id img-xxxx。",
-	"INSTANCE_NAME_TOO_LONG":         "缩短 --name，实例名称最长 64 个字符。",
+	"INSTANCE_NAME_TOO_LONG":         "缩短 --name，实例名称最长 128 个字符。",
 	"LISTEN_HOST_INVALID":            "SOCKS5 监听地址使用回环地址，例如 127.0.0.1 或 ::1。",
 	"LISTEN_PORT_INVALID":            "选择 1 到 65535 之间的端口，例如 --listen-port 1080。",
 	"LOG_LINES_INVALID":              "行数使用大于零的整数，例如 --lines 200。",
-	"MAX_HOURLY_INVALID":             "价格上限使用大于零的数字，例如 --max-hourly 0.08。",
-	"MCP_CLIENT_UNKNOWN":             "可用客户端：codex、claude、claude-code、cursor、vscode。",
+	"MAX_HOURLY_INVALID":             "价格上限使用大于等于零的有限数字，例如 --max-hourly 0.08；0 表示不限制。",
+	"MCP_CLIENT_UNKNOWN":             "可用客户端：codex、claude、claude-desktop（claude_desktop）、claude-code、cursor、vscode（vs-code）。",
 	"REMOTE_COMMAND_INVALID":         "",
 	"REMOTE_COMMAND_REQUIRED":        "远程命令写在 -- 后面，例如 tct exec -- uname -a。",
 	"SECURITY_GROUP_REQUIRES_REGION": "同时提供 --region，例如 --region ap-guangzhou --security-group-id sg-xxxx。",
@@ -66,7 +77,7 @@ var argumentHints = map[string]string{
 	"SKILL_PATH_INVALID":             "检查 --dest 路径，文件名为 SKILL.md 或传入一个目录。",
 	"SOURCE_IP_INVALID":              "SSH 来源使用 auto、IPv4 地址或 CIDR。",
 	"SOURCE_IP_NOT_IPV4":             "SSH 来源使用 IPv4 地址或 CIDR，例如 203.0.113.10 或 203.0.113.0/24。",
-	"SOURCE_IP_UNRESOLVED":           "用 --ssh-source 指定当前公网 IPv4 或 CIDR。",
+	"SOURCE_IP_UNRESOLVED":           "用 --ssh-source 指定当前公网 IPv4 或 CIDR，或使用默认的 0.0.0.0/0。",
 	"SSH_PORT_INVALID":               "SSH 端口使用 1 到 65535 之间的整数。",
 	"SSH_PORT_REQUIRES_CUSTOM_IMAGE": "官方 Ubuntu 镜像使用 22 端口。需要自定义端口时提供 --image-id 和 --region。",
 	"TTL_INVALID":                    "使用 30m、2h、8h 这类时间写法。",
@@ -81,7 +92,7 @@ func exitCodeForCode(code string) int {
 }
 
 var errorHints = map[string]string{
-	"CREDENTIALS_MISSING":                 "运行 tct init 配置凭据，或设置 TENCENTCLOUD_SECRET_ID 和 TENCENTCLOUD_SECRET_KEY。",
+	"CREDENTIALS_MISSING":                 "运行 tct init 配置凭据，或设置 TENCENTCLOUD_SECRET_ID、TENCENTCLOUD_SECRET_KEY 和可选的 TENCENTCLOUD_SESSION_TOKEN。",
 	"CREDENTIAL_VERIFY_FAILED":            "检查 SecretId、SecretKey 和子账号的 cvm:DescribeRegions 权限。",
 	"CREDENTIAL_FILE_PERMISSIONS":         "运行 chmod 600 修正凭据文件权限。",
 	"CLOUD_CLIENT_FAILED":                 "检查凭据是否为空，重新运行 tct init。",
@@ -95,13 +106,16 @@ var errorHints = map[string]string{
 	"STATE_INVALID":                       "检查状态文件内容，必要时运行 tct down 后重新 tct up。",
 	"RUNTIME_STATE_INVALID":               "检查代理状态文件，或运行 tct stop 后重新 tct restart。",
 	"RUNTIME_STATE_PERMISSIONS":           "运行 chmod 600 修正代理状态文件权限。",
-	"INSTANCE_READY_FAILED":               "查看 details 中的实例状态，删除未就绪实例后重新执行 tct up。",
+	"INSTANCE_READY_FAILED":               "查看 details.instance_preserved 判断实例是否保留；保留的实例用 tct status 查看状态，tct restart 重试启动代理，tct down 清理。",
 	"CONFIG_ERROR":                        "运行 tct config show 查看配置，或删除配置文件后执行 tct config init。",
-	"PROXY_START_FAILED":                  "运行 tct logs 查看代理日志，检查安全组 SSH 来源和实例网络。",
+	"PROXY_START_FAILED":                  "运行 tct logs 查看代理日志。实例已保留，运行 tct restart 重试启动代理，或运行 tct down 清理。",
 	"PROXY_CHECK_FAILED":                  "确认代理正在运行：tct status，然后运行 tct restart。",
 	"INSTANCE_NO_PUBLIC_IP":               "实例没有公网 IP。运行 tct down 后重新 tct up。",
 	"INSTANCE_NOT_READY":                  "实例仍在启动。等待后重试 tct up，或查看 tct status。",
-	"INSTANCE_NOT_MANAGED":                "tct terminate 只终止带 ManagedBy=tct 标签或与本地状态一致的实例。先运行 tct list 核对实例 ID。",
+	"INSTANCE_NOT_MANAGED":                "tct terminate 只终止带 ManagedBy=tct 标签的实例。先运行 tct list 核对实例 ID。",
+	"INSTANCE_PROTECTED":                  "在腾讯云控制台关闭实例的销毁保护，或让保护过期后重试 tct down 或 tct terminate。",
+	"INSTANCE_RESTRICTED":                 "实例处于受限状态，先查看腾讯云控制台中的实例限制说明，恢复后再运行 tct up。",
+	"INSTANCE_OPERATION_FAILED":           "实例最近一次操作失败，先查看腾讯云控制台中的实例操作记录，再重试 tct up。",
 	"INSTANCE_QUERY_FAILED":               "检查凭据权限和网络，然后运行 tct status。",
 	"INSTANCE_QUERY_UNCONFIRMED":          "查询结果不明确时 tct 会保留本地状态。检查凭据和网络后重试 tct terminate 或 tct down。",
 	"INSTANCE_CREATE_FAILED":              "查看 details.last_error。放宽价格或机型限制后重试。",
@@ -120,13 +134,14 @@ var errorHints = map[string]string{
 	"CONFIG_FILE_READ_FAILED":             "检查配置文件是否可读，然后重试。",
 	"CONFIG_FILE_STAT_FAILED":             "检查配置文件路径和权限，然后重试。",
 	"CONFIG_DIRECTORY_CREATE_FAILED":      "检查配置目录路径和权限，然后重试。",
+	"CONFIG_DIRECTORY_PERMISSIONS":        "运行 chmod 700 修正配置目录权限。",
 	"CONFIG_DIRECTORY_PERMISSIONS_FAILED": "运行 chmod 700 修正配置目录权限。",
 	"CONFIG_ENCODE_FAILED":                "检查配置取值，修正后重试。",
 	"CONFIG_NIL":                          "检查配置调用参数，或运行 tct config init 重新生成。",
 	"CONFIG_WRITE_FAILED":                 "检查配置目录是否可写、磁盘空间是否充足，然后重试。",
 	"CONFIG_PATH_INVALID":                 "检查 --config 或 TCT_CONFIG 的路径写法。",
 	"CONFIG_PATH_UNAVAILABLE":             "设置 HOME 环境变量后重试。",
-	"COMPLETION_SHELL_UNSUPPORTED":        "可用 shell：bash、zsh、fish、powershell。",
+	"COMPLETION_SHELL_UNSUPPORTED":        "可用 shell：bash、zsh、fish、powershell、pwsh。",
 	"SKILL_FILE_EXISTS":                   "加 --force 覆盖已有 Skill 文件。",
 	"SKILL_WRITE_FAILED":                  "检查目标目录是否可写、磁盘空间是否充足，然后重试。",
 	"INIT_INPUT_FAILED":                   "改用 tct init --secret-id ID --secret-key KEY --non-interactive。",
@@ -144,6 +159,7 @@ var errorHints = map[string]string{
 	"CREDENTIAL_FILE_INVALID":             "凭据文件需要是包含 SecretId 和 SecretKey 的 JSON 对象。",
 	"CREDENTIAL_FIELDS_MISSING":           "在凭据文件中填写 SecretId 和 SecretKey。",
 	"CREDENTIAL_DIR_CREATE_FAILED":        "检查凭据目录路径和写入权限。",
+	"CREDENTIAL_DIR_PERMISSIONS":          "运行 chmod 700 修正凭据目录权限。",
 	"CREDENTIAL_DIR_PERMISSIONS_FAILED":   "运行 chmod 700 修正凭据目录权限。",
 	"CREDENTIAL_PATH_INVALID":             "检查 --credentials 或 TCT_CRED 的路径写法。",
 	"HOME_UNAVAILABLE":                    "设置 HOME 环境变量，或显式传入路径选项。",
@@ -188,7 +204,7 @@ var errorHints = map[string]string{
 	"SECURITY_GROUP_CREATE_FAILED":        "检查 VPC 权限和地域配额，然后重试。",
 	"SECURITY_GROUP_RECORD_FAILED":        "检查状态目录权限，然后重试 tct down。",
 	"PROXY_PID_UNVERIFIED":                "运行 tct stop 清理代理状态，再运行 tct restart。",
-	"SSH_CONNECT_FAILED":                  "检查安全组 SSH 来源是否包含当前公网 IP。",
+	"SSH_CONNECT_FAILED":                  "实例已保留。检查安全组 SSH 来源和实例状态，运行 tct restart 重试启动代理，或运行 tct down 清理。",
 	"SSH_EXEC_FAILED":                     "读取 details.stderr，确认远端命令和网络。",
 	"REGIONS_QUERY_FAILED":                "检查凭据权限和网络，然后运行 tct regions。",
 }

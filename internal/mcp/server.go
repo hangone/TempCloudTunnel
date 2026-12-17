@@ -8,13 +8,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 	"sync"
 )
 
 const (
 	jsonRPCVersion         = "2.0"
-	defaultProtocolVersion = "2025-06-18"
+	defaultProtocolVersion = "2025-11-25"
 	keyMessages            = "messages"
 	codeParseError         = -32700
 	codeInvalidRequest     = -32600
@@ -37,11 +38,11 @@ func failure(code int, message string) *rpcError {
 }
 
 type requestEnvelope struct {
-	JSONRPC   string          `json:"jsonrpc"`
-	IgnoredID json.RawMessage `json:"ID"`
-	ID        json.RawMessage `json:"id"`
-	Method    string          `json:"method"`
-	Params    json.RawMessage `json:"params"`
+	JSONRPC string
+	ID      json.RawMessage
+	Method  string
+	Params  json.RawMessage
+	key     string
 }
 
 type responseEnvelope struct {
@@ -62,6 +63,8 @@ type session struct {
 	output      io.Writer
 	writeMu     sync.Mutex
 	writeErr    error
+	cancel      context.CancelFunc
+	stopOnce    sync.Once
 }
 
 // Serve 在给定输入输出上运行 MCP stdio 服务，阻塞到输入结束或 ctx 取消。
@@ -74,8 +77,10 @@ func Serve(ctx context.Context, input io.Reader, output io.Writer, server *Serve
 	case output == nil:
 		return errors.New("MCP 输出为空")
 	}
+	sessionCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	state := &session{
-		Server: server, output: output, initialized: !server.RequireInitialization,
+		Server: server, output: output, initialized: !server.RequireInitialization, cancel: cancel,
 		tools:     make(map[string]Tool, len(server.Tools)),
 		resources: make(map[string]Resource, len(server.Resources)),
 		prompts:   make(map[string]Prompt, len(server.Prompts)),
@@ -90,37 +95,49 @@ func Serve(ctx context.Context, input io.Reader, output io.Writer, server *Serve
 		state.prompts[prompt.Name] = prompt
 	}
 
-	readErr := state.read(ctx, input)
+	readErr := state.read(sessionCtx, input)
+	state.stop()
 	state.workers.Wait()
+	state.writeMu.Lock()
+	writeErr := state.writeErr
+	state.writeMu.Unlock()
+	if writeErr != nil {
+		return writeErr
+	}
 	if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, context.Canceled) {
 		return fmt.Errorf("读取 MCP 输入失败: %w", readErr)
 	}
-	return state.writeErr
+	return nil
+}
+
+func (state *session) stop() {
+	state.stopOnce.Do(func() {
+		if state.cancel != nil {
+			state.cancel()
+		}
+	})
 }
 
 func (state *session) read(ctx context.Context, input io.Reader) error {
 	reader := newMessageReader(input)
-	if ctx.Done() == nil {
-		for {
-			data, err := reader.next()
-			if err != nil {
-				return err
-			}
-			state.dispatch(ctx, data)
-		}
+	type readResult struct {
+		data []byte
+		err  error
 	}
-	inputs := make(chan []byte)
-	var readErr error
+	inputs := make(chan readResult)
 	go func() {
 		defer close(inputs)
 		for {
 			data, err := reader.next()
 			if err != nil {
-				readErr = err
+				select {
+				case inputs <- readResult{err: err}:
+				case <-ctx.Done():
+				}
 				return
 			}
 			select {
-			case inputs <- data:
+			case inputs <- readResult{data: data}:
 			case <-ctx.Done():
 				return
 			}
@@ -133,11 +150,20 @@ func (state *session) read(ctx context.Context, input io.Reader) error {
 				_ = closer.Close()
 			}
 			return nil
-		case data, open := <-inputs:
+		case result, open := <-inputs:
 			if !open {
-				return readErr
+				return nil
 			}
-			state.dispatch(ctx, data)
+			if result.err != nil {
+				return result.err
+			}
+			if ctx.Err() != nil {
+				return nil
+			}
+			state.dispatch(ctx, result.data)
+			if ctx.Err() != nil {
+				return nil
+			}
 		}
 	}
 }
@@ -171,43 +197,244 @@ func encodeResponse(id json.RawMessage, result any) []byte {
 }
 
 func canonicalID(id json.RawMessage) json.RawMessage {
-	if len(id) == 0 || (id[0] != '{' && id[0] != '[' && !bytes.ContainsAny(id, "\\<>&\u2028\u2029")) {
-		return id
+	trimmed := bytes.TrimSpace(id)
+	if len(trimmed) == 0 {
+		return nil
 	}
-	decoder := json.NewDecoder(bytes.NewReader(id))
-	decoder.UseNumber()
-	var value any
-	if decoder.Decode(&value) == nil {
-		id, _ = json.Marshal(value)
+	switch trimmed[0] {
+	case '"':
+		var value string
+		if err := json.Unmarshal(trimmed, &value); err != nil {
+			return nil
+		}
+		normalized, err := json.Marshal(value)
+		if err != nil {
+			return nil
+		}
+		return normalized
+	case 'n':
+		if bytes.Equal(trimmed, []byte("null")) {
+			return json.RawMessage("null")
+		}
+		return nil
+	case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		normalized, ok := normalizeJSONNumber(trimmed)
+		if !ok {
+			return nil
+		}
+		return normalized
+	default:
+		return nil
 	}
-	return id
+}
+
+func canonicalIDKey(id json.RawMessage) string {
+	trimmed := bytes.TrimSpace(id)
+	if len(trimmed) == 0 {
+		return ""
+	}
+	switch trimmed[0] {
+	case '"':
+		var value string
+		if err := json.Unmarshal(trimmed, &value); err != nil {
+			return ""
+		}
+		return "s:" + value
+	case 'n':
+		if bytes.Equal(trimmed, []byte("null")) {
+			return "null"
+		}
+		return ""
+	case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		negative, digits, exponent, ok := parseJSONNumber(trimmed)
+		if !ok {
+			return ""
+		}
+		sign := ""
+		if negative && digits != "0" {
+			sign = "-"
+		}
+		return "n:" + sign + digits + "e" + strconv.Itoa(exponent)
+	default:
+		return ""
+	}
+}
+
+func parseJSONNumber(token []byte) (negative bool, digits string, exponent int, ok bool) {
+	text := string(token)
+	index := 0
+	if index < len(text) && text[index] == '-' {
+		negative = true
+		index++
+	}
+	intStart := index
+	for index < len(text) && text[index] >= '0' && text[index] <= '9' {
+		index++
+	}
+	if index == intStart || (text[intStart] == '0' && index-intStart > 1) {
+		return false, "", 0, false
+	}
+	intPart := text[intStart:index]
+	fracPart := ""
+	if index < len(text) && text[index] == '.' {
+		index++
+		fracStart := index
+		for index < len(text) && text[index] >= '0' && text[index] <= '9' {
+			index++
+		}
+		if index == fracStart {
+			return false, "", 0, false
+		}
+		fracPart = text[fracStart:index]
+	}
+	expPart := 0
+	if index < len(text) && (text[index] == 'e' || text[index] == 'E') {
+		index++
+		expNegative := false
+		if index < len(text) && (text[index] == '+' || text[index] == '-') {
+			expNegative = text[index] == '-'
+			index++
+		}
+		expStart := index
+		for index < len(text) && text[index] >= '0' && text[index] <= '9' {
+			index++
+		}
+		if index == expStart {
+			return false, "", 0, false
+		}
+		expDigits := strings.TrimLeft(text[expStart:index], "0")
+		if len(expDigits) > 9 {
+			return false, "", 0, false
+		}
+		if expDigits != "" {
+			value, err := strconv.Atoi(expDigits)
+			if err != nil {
+				return false, "", 0, false
+			}
+			if expNegative {
+				value = -value
+			}
+			expPart = value
+		}
+	}
+	if index != len(text) {
+		return false, "", 0, false
+	}
+	digits = strings.TrimLeft(intPart+fracPart, "0")
+	exponent = expPart - len(fracPart)
+	if digits == "" {
+		return false, "0", 0, true
+	}
+	for len(digits) > 1 && digits[len(digits)-1] == '0' {
+		digits = digits[:len(digits)-1]
+		exponent++
+	}
+	return negative, digits, exponent, true
+}
+
+func normalizeJSONNumber(token []byte) (json.RawMessage, bool) {
+	negative, digits, exponent, ok := parseJSONNumber(token)
+	if !ok {
+		return nil, false
+	}
+	if digits == "0" {
+		return json.RawMessage("0"), true
+	}
+	sign := ""
+	if negative {
+		sign = "-"
+	}
+	if exponent >= 0 {
+		if exponent <= 1024 && len(digits)+exponent <= 1024 {
+			return json.RawMessage(sign + digits + strings.Repeat("0", exponent)), true
+		}
+		return json.RawMessage(sign + digits + "e" + strconv.Itoa(exponent)), true
+	}
+	position := len(digits) + exponent
+	if position > 0 && len(digits) <= 1024 {
+		return json.RawMessage(sign + digits[:position] + "." + digits[position:]), true
+	}
+	if position <= 0 && -position <= 1024 && len(digits) <= 1024 {
+		return json.RawMessage(sign + "0." + strings.Repeat("0", -position) + digits), true
+	}
+	return json.RawMessage(sign + digits + "e" + strconv.Itoa(exponent)), true
 }
 
 func (state *session) parseRequest(raw []byte) (requestEnvelope, *rpcError) {
 	var request requestEnvelope
-	err := json.Unmarshal(raw, &request)
-	if err != nil || bytes.TrimSpace(raw)[0] != '{' {
-		var object map[string]json.RawMessage
-		parseErr := json.NewDecoder(bytes.NewReader(raw)).Decode(&object)
-		if _, typeError := parseErr.(*json.UnmarshalTypeError); parseErr != nil && !typeError {
-			return requestEnvelope{}, failure(codeParseError, "请求不是有效的 JSON: "+parseErr.Error())
-		}
-		if object == nil {
-			return requestEnvelope{}, failure(codeInvalidRequest, "请求必须是 JSON 对象")
-		}
-		request.ID = object["id"]
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return request, failure(codeInvalidRequest, "请求不能为空")
 	}
-	request.ID = canonicalID(request.ID)
-	switch {
-	case request.ID == nil:
-		var params struct{ RequestID json.RawMessage }
-		if err == nil && strings.TrimSpace(request.Method) == "notifications/cancelled" && json.Unmarshal(request.Params, &params) == nil {
-			if cancel, ok := state.active.Load(string(canonicalID(params.RequestID))); ok {
-				cancel.(context.CancelFunc)()
+	var object map[string]json.RawMessage
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	if err := decoder.Decode(&object); err != nil {
+		var typeError *json.UnmarshalTypeError
+		if errors.As(err, &typeError) {
+			return request, failure(codeInvalidRequest, "请求必须是 JSON 对象")
+		}
+		return request, failure(codeParseError, "请求不是有效的 JSON: "+err.Error())
+	}
+	if object == nil {
+		return request, failure(codeInvalidRequest, "请求必须是 JSON 对象")
+	}
+	parseFailed := false
+	parseMessage := ""
+	var trailing json.RawMessage
+	if err := decoder.Decode(&trailing); err != io.EOF {
+		parseFailed = true
+		if err != nil {
+			parseMessage = "请求格式无效: " + err.Error()
+		} else {
+			parseMessage = "请求格式无效: 存在多余内容"
+		}
+	}
+	idRaw, hasID := object["id"]
+	if hasID {
+		canonical := canonicalID(idRaw)
+		if canonical == nil {
+			return requestEnvelope{}, failure(codeInvalidRequest, "请求 id 必须是 string、number 或 null")
+		}
+		request.ID = canonical
+		request.key = canonicalIDKey(idRaw)
+	}
+	if value, present := object["jsonrpc"]; present {
+		if err := json.Unmarshal(value, &request.JSONRPC); err != nil {
+			parseFailed = true
+			if parseMessage == "" {
+				parseMessage = "请求格式无效: jsonrpc 必须是 string"
 			}
 		}
-	case err != nil:
-		return request, failure(codeInvalidRequest, "请求格式无效: "+err.Error())
+	}
+	if value, present := object["method"]; present {
+		if err := json.Unmarshal(value, &request.Method); err != nil {
+			parseFailed = true
+			if parseMessage == "" {
+				parseMessage = "请求格式无效: method 必须是 string"
+			}
+		}
+	}
+	if params, present := object["params"]; present {
+		request.Params = params
+	}
+	if parseFailed {
+		return request, failure(codeInvalidRequest, parseMessage)
+	}
+	if request.ID == nil {
+		if request.JSONRPC == jsonRPCVersion && strings.TrimSpace(request.Method) == "notifications/cancelled" {
+			var params struct {
+				RequestID json.RawMessage `json:"requestId"`
+			}
+			if json.Unmarshal(request.Params, &params) == nil {
+				if key := canonicalIDKey(params.RequestID); key != "" {
+					if cancel, ok := state.active.Load(key); ok {
+						cancel.(context.CancelFunc)()
+					}
+				}
+			}
+		}
+		return request, nil
+	}
+	switch {
 	case request.JSONRPC != jsonRPCVersion:
 		return request, failure(codeInvalidRequest, "jsonrpc 字段值必须为 2.0")
 	case strings.TrimSpace(request.Method) == "":
@@ -227,6 +454,9 @@ var handlers = map[string]func(*session, context.Context, json.RawMessage) any{
 }
 
 func (state *session) dispatch(ctx context.Context, raw []byte) {
+	if ctx.Err() != nil {
+		return
+	}
 	request, problem := state.parseRequest(raw)
 	id := request.ID
 	if problem != nil {
@@ -235,6 +465,10 @@ func (state *session) dispatch(ctx context.Context, raw []byte) {
 	}
 	if id == nil {
 		return
+	}
+	key := request.key
+	if key == "" {
+		key = canonicalIDKey(id)
 	}
 	handler := handlers[request.Method]
 	execute := func(ctx context.Context) (out []byte) {
@@ -249,11 +483,13 @@ func (state *session) dispatch(ctx context.Context, raw []byte) {
 		return encodeResponse(id, state.call(request.Method, request.Params))
 	}
 	if handler == nil {
-		state.write(execute(ctx))
+		out := execute(ctx)
+		if ctx.Err() == nil {
+			state.write(out)
+		}
 		return
 	}
 	requestCtx, cancel := context.WithCancel(ctx)
-	key := string(id)
 	if _, active := state.active.LoadOrStore(key, cancel); active {
 		cancel()
 		state.write(encodeResponse(id, failure(codeInvalidRequestID, "请求 ID 正在处理中，客户端必须为并发请求使用不同 ID。")))
@@ -262,7 +498,11 @@ func (state *session) dispatch(ctx context.Context, raw []byte) {
 	state.workers.Go(func() {
 		defer cancel()
 		defer state.active.Delete(key)
-		state.write(execute(requestCtx))
+		out := execute(requestCtx)
+		if requestCtx.Err() != nil {
+			return
+		}
+		state.write(out)
 	})
 }
 
@@ -274,6 +514,7 @@ func (state *session) write(data []byte) {
 	}
 	if err := writeMessage(state.output, data); err != nil {
 		state.writeErr = fmt.Errorf("写入 MCP 输出失败: %w", err)
+		state.stop()
 	}
 }
 
@@ -312,7 +553,9 @@ func (state *session) call(method string, raw json.RawMessage) any {
 			return problem
 		}
 		version := strings.TrimSpace(params.ProtocolVersion)
-		if version != "2024-11-05" && version != "2025-03-26" {
+		switch version {
+		case "2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25":
+		default:
 			version = defaultProtocolVersion
 		}
 		state.initialized = true
@@ -421,7 +664,7 @@ func (state *session) readResource(ctx context.Context, raw json.RawMessage) any
 		}
 		return &rpcError{codeInternalError, fmt.Sprintf("读取资源 %s 失败: %v", uri, err), data}
 	}
-	return map[string]any{"contents": []map[string]string{{"uri": uri, "mimeType": cmp.Or(resource.MIMEType, "text/plain"), "text": text}}}
+	return map[string]any{"contents": []Content{{URI: uri, MIMEType: cmp.Or(resource.MIMEType, "text/plain"), Text: text}}}
 }
 
 func (state *session) getPrompt(ctx context.Context, raw json.RawMessage) any {
