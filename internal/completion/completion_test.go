@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -99,6 +100,51 @@ func TestGenerateIncludesCoreContent(t *testing.T) {
 			}
 			if !strings.Contains(script, "由 tct 生成") {
 				t.Errorf("脚本头缺少生成说明")
+			}
+			if !strings.Contains(script, "# 腾讯云抢占式实例代理工具") {
+				t.Errorf("脚本头缺少 Spec.Description")
+			}
+		})
+	}
+}
+
+func TestGenerateIncludesDescriptionHeader(t *testing.T) {
+	spec := sampleSpec()
+	spec.Description = "第一行\n第二行\t附加"
+	for _, shell := range []string{"bash", "zsh", "fish", "powershell"} {
+		t.Run(shell, func(t *testing.T) {
+			script, err := Generate(shell, spec)
+			if err != nil {
+				t.Fatalf("Generate(%q) 返回错误：%v", shell, err)
+			}
+			header := "# 第一行 第二行 附加\n"
+			if shell == "zsh" {
+				if !strings.HasPrefix(script, "#compdef tct\n"+header) {
+					t.Errorf("zsh 脚本头缺少描述注释：%s", script)
+				}
+			} else if !strings.HasPrefix(script, header) {
+				t.Errorf("%s 脚本头缺少描述注释：%s", shell, script)
+			}
+			if strings.Contains(script, "第一行\n第二行") {
+				t.Errorf("%s 描述注释包含未清洗的换行", shell)
+			}
+			assertScriptSyntax(t, shell, script)
+		})
+	}
+	for _, shell := range []string{"bash", "zsh", "fish", "powershell"} {
+		t.Run("empty/"+shell, func(t *testing.T) {
+			empty := sampleSpec()
+			empty.Description = " \n\t"
+			script, err := Generate(shell, empty)
+			if err != nil {
+				t.Fatalf("Generate(%q) 返回错误：%v", shell, err)
+			}
+			if shell == "zsh" {
+				if !strings.HasPrefix(script, "#compdef tct\n# 由 tct 生成") {
+					t.Errorf("空描述生成了多余注释：%s", script)
+				}
+			} else if !strings.HasPrefix(script, "# 由 tct 生成") {
+				t.Errorf("空描述生成了多余注释：%s", script)
 			}
 		})
 	}
@@ -446,13 +492,18 @@ func TestNestedCompletion(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, fragment := range []string{
-			"'--mode' = @('fast', 'auto', 'slow')",
+			"'' = @{\n            '--region' = @('ap-guangzhou', 'ap-shanghai')\n            '-r' = @('ap-guangzhou', 'ap-shanghai')\n        }",
+			"'up check' = @{\n            '--mode' = @('fast', 'auto')\n            '--region' = @('ap-guangzhou', 'ap-shanghai')\n            '-m' = @('fast', 'auto')\n            '-r' = @('ap-guangzhou', 'ap-shanghai')\n        }",
+			"'status' = @{\n            '--mode' = @('auto', 'slow')\n            '--region' = @('ap-guangzhou', 'ap-shanghai')\n            '-r' = @('ap-guangzhou', 'ap-shanghai')\n        }",
 			"'up check' = @{ ValueFlags = @('--mode', '--region', '-m', '-r');",
 			"'status' = @{ ValueFlags = @('--mode', '--region', '-r');",
 		} {
 			if !strings.Contains(script, fragment) {
 				t.Errorf("期望 PowerShell 包含 %q", fragment)
 			}
+		}
+		if strings.Contains(script, "'--mode' = @('fast', 'auto', 'slow')") {
+			t.Errorf("PowerShell 仍把不同命令的 --mode 枚举合并")
 		}
 	})
 	for _, test := range []struct {
@@ -468,17 +519,21 @@ run() {
 }
 run tct -r ap-shanghai up -z zone check -m ''
 run tct status --mode ''
-run tct --mode=
-`, "fast auto\nauto slow\n--mode=fast --mode=auto --mode=slow\n"},
+run tct up check --mode=
+run tct status --mode=
+`, "fast auto\nauto slow\n--mode=fast --mode=auto\n--mode=auto --mode=slow\n"},
 		{"zsh", `
 compadd() { print -r -- "${@[-1]}" }
 _arguments() { [[ "$*" == *'--mode:值:(fast auto)'* ]] && print nested }
+_describe() { : }
 run() { words=("$@"); CURRENT=$#; _tct }
 run tct up -z zone check -m ''
-run tct --mode=a
+run tct up check --mode=
+run tct status --mode=s
 run tct exec -- --mode=s
-`, "nested\n--mode=auto\n"},
-		{"fish", `complete -C 'tct up check --mode f'`, "fast\n"},
+`, "nested\n--mode=fast\n--mode=auto\n--mode=slow\n"},
+		{"fish", `complete -C 'tct up check --mode f'
+complete -C 'tct status --mode s'`, "fast\nslow\n"},
 		{"pwsh", `
 function Invoke-TestCompletion($elements, $prefix) {
     $ast = [pscustomobject]@{ CommandElements = $elements }
@@ -487,8 +542,12 @@ function Invoke-TestCompletion($elements, $prefix) {
 Invoke-TestCompletion @('tct', 'up', '-z', 'zone', 'check', '-m', 'f') 'f'
 Invoke-TestCompletion @('tct', 'up', '--zone') ''
 Invoke-TestCompletion @('tct', 'status', '--m') '--m'
+Invoke-TestCompletion @('tct', 'up', 'check', '--mode', 's') 's'
+Invoke-TestCompletion @('tct', 'status', '--mode', 'f') 'f'
+Invoke-TestCompletion @('tct', 'up', 'check', '--mode=') '--mode='
+Invoke-TestCompletion @('tct', 'status', '--mode=') '--mode='
 Invoke-TestCompletion @('tct', 'exec', '--') ''
-`, "fast\n--mode\n"},
+`, "fast\n--mode\n--mode=fast\n--mode=auto\n--mode=auto\n--mode=slow\n"},
 	} {
 		t.Run(test.shell, func(t *testing.T) {
 			shell, err := exec.LookPath(test.shell)
@@ -514,6 +573,339 @@ Invoke-TestCompletion @('tct', 'exec', '--') ''
 			}
 		})
 	}
+}
+
+func enumIsolationSpec() Spec {
+	return Spec{
+		Name: "tct",
+		GlobalFlags: []Flag{
+			{Name: "region", Short: "r", TakesValue: true, Values: []string{"ap-guangzhou", "ap-shanghai"}},
+		},
+		Commands: []Command{
+			{
+				Name: "alpha",
+				Flags: []Flag{
+					{Name: "mode", Short: "m", TakesValue: true, Values: []string{"fast", "shared"}},
+				},
+			},
+			{
+				Name: "beta",
+				Flags: []Flag{
+					{Name: "mode", Short: "m", TakesValue: true, Values: []string{"slow", "shared"}},
+				},
+			},
+			{
+				Name: "plain",
+				Flags: []Flag{
+					{Name: "other", TakesValue: true},
+				},
+			},
+		},
+	}
+}
+
+func TestBashEnumScopesAreIsolated(t *testing.T) {
+	script, err := Generate("bash", enumIsolationSpec())
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertScriptSyntax(t, "bash", script)
+	cases := []struct {
+		name  string
+		words []string
+		want  []string
+	}{
+		{"alpha 等号枚举", []string{"tct", "alpha", "--mode="}, []string{"--mode=fast", "--mode=shared"}},
+		{"beta 等号枚举", []string{"tct", "beta", "--mode="}, []string{"--mode=slow", "--mode=shared"}},
+		{"alpha 前缀过滤", []string{"tct", "alpha", "--mode=s"}, []string{"--mode=shared"}},
+		{"beta 隔离 alpha 值", []string{"tct", "beta", "--mode=f"}, nil},
+		{"beta 前缀过滤", []string{"tct", "beta", "--mode=s"}, []string{"--mode=slow", "--mode=shared"}},
+		{"子命令继承全局枚举", []string{"tct", "alpha", "--region=ap"}, []string{"--region=ap-guangzhou", "--region=ap-shanghai"}},
+		{"未知命令", []string{"tct", "missing", "--mode="}, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := runBashCompletion(t, script, tc.words...)
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("补全结果 %v，期望 %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestZshEnumScopesAreIsolated(t *testing.T) {
+	script, err := Generate("zsh", enumIsolationSpec())
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertScriptSyntax(t, "zsh", script)
+	cases := []struct {
+		name  string
+		words []string
+		want  []string
+	}{
+		{"alpha 等号枚举", []string{"tct", "alpha", "--mode="}, []string{"--mode=fast", "--mode=shared"}},
+		{"beta 等号枚举", []string{"tct", "beta", "--mode="}, []string{"--mode=slow", "--mode=shared"}},
+		{"alpha 前缀过滤", []string{"tct", "alpha", "--mode=s"}, []string{"--mode=shared"}},
+		{"beta 隔离 alpha 值", []string{"tct", "beta", "--mode=f"}, nil},
+		{"beta 前缀过滤", []string{"tct", "beta", "--mode=s"}, []string{"--mode=slow", "--mode=shared"}},
+		{"子命令继承全局枚举", []string{"tct", "alpha", "--region=ap"}, []string{"--region=ap-guangzhou", "--region=ap-shanghai"}},
+		{"未知命令", []string{"tct", "missing", "--mode="}, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := runZshCompletion(t, script, tc.words...)
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("补全结果 %v，期望 %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestPowerShellEnumScopesAndEquals(t *testing.T) {
+	script, err := Generate("powershell", enumIsolationSpec())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pwshScript, err := Generate("pwsh", enumIsolationSpec())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pwshScript != script {
+		t.Errorf("pwsh 与 powershell 生成的脚本不一致")
+	}
+	for _, fragment := range []string{
+		"'' = @{\n            '--region' = @('ap-guangzhou', 'ap-shanghai')\n            '-r' = @('ap-guangzhou', 'ap-shanghai')\n        }",
+		"'alpha' = @{\n            '--mode' = @('fast', 'shared')\n            '--region' = @('ap-guangzhou', 'ap-shanghai')\n            '-m' = @('fast', 'shared')\n            '-r' = @('ap-guangzhou', 'ap-shanghai')\n        }",
+		"'beta' = @{\n            '--mode' = @('slow', 'shared')\n            '--region' = @('ap-guangzhou', 'ap-shanghai')\n            '-m' = @('slow', 'shared')\n            '-r' = @('ap-guangzhou', 'ap-shanghai')\n        }",
+		"$scopeEnums = $enumValues[$path]",
+		"$wordToComplete -match '^(--[^=]+)=(.*)$'",
+		`$candidates = @($scopeEnums[$token] | ForEach-Object { "${token}=$_" })`,
+		"if (!$scopeEnums.ContainsKey($prev)) { return }",
+	} {
+		if !strings.Contains(script, fragment) {
+			t.Errorf("PowerShell 脚本缺少 %q", fragment)
+		}
+	}
+	for _, forbidden := range []string{
+		"'--mode' = @('fast', 'shared', 'slow')",
+		"'--mode' = @('slow', 'shared', 'fast')",
+		"$enumValues.ContainsKey",
+	} {
+		if strings.Contains(script, forbidden) {
+			t.Errorf("PowerShell 脚本仍包含 %q", forbidden)
+		}
+	}
+}
+
+func TestPositionalCandidatesAreDeduped(t *testing.T) {
+	spec := Spec{
+		Name: "tct",
+		Commands: []Command{
+			{
+				Name:        "deploy",
+				Subcommands: []Command{{Name: "check"}},
+				Arguments:   []string{"check", "staging", "staging"},
+			},
+		},
+	}
+	t.Run("bash", func(t *testing.T) {
+		script, err := Generate("bash", spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertScriptSyntax(t, "bash", script)
+		got := runBashCompletion(t, script, "tct", "deploy", "")
+		want := []string{"check", "staging"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("补全结果 %v，期望 %v", got, want)
+		}
+	})
+	t.Run("zsh", func(t *testing.T) {
+		script, err := Generate("zsh", spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertScriptSyntax(t, "zsh", script)
+		shellPath, err := exec.LookPath("zsh")
+		if err != nil {
+			t.Skip("环境没有 zsh，跳过")
+		}
+		probe := "compdef() { : }\n" + script + `
+compadd() { print -r -- "compadd:${__tct_commands[*]}" }
+_describe() { print -r -- "describe:${__tct_commands[*]}" }
+_arguments() { : }
+run() {
+    words=("$@")
+    CURRENT=${#words}
+    __tct_commands=()
+    _tct
+}
+run tct deploy ''
+`
+		output, err := exec.Command(shellPath, "-f", "-c", probe).CombinedOutput()
+		if err != nil {
+			t.Fatalf("zsh 运行补全函数失败：%v\n%s", err, output)
+		}
+		got := strings.TrimSpace(string(output))
+		want := "describe:check\ncompadd:staging"
+		if got != want {
+			t.Fatalf("补全输出 %q，期望 %q", got, want)
+		}
+	})
+	t.Run("fish", func(t *testing.T) {
+		script, err := Generate("fish", spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertScriptSyntax(t, "fish", script)
+		if strings.Count(script, "-a 'check'") != 1 {
+			t.Errorf("fish 子命令 check 补全次数异常：\n%s", script)
+		}
+		if strings.Count(script, "-a 'staging'") != 1 {
+			t.Errorf("fish 位置参数 staging 补全次数异常：\n%s", script)
+		}
+		if strings.Contains(script, "-a 'check staging'") || strings.Contains(script, "staging staging") {
+			t.Errorf("fish 位置参数仍包含重复项：\n%s", script)
+		}
+	})
+	t.Run("powershell", func(t *testing.T) {
+		script, err := Generate("powershell", spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fragment := "'deploy' = @{ ValueFlags = @(); Options = @(); Positional = @('check', 'staging') }"
+		if !strings.Contains(script, fragment) {
+			t.Errorf("PowerShell 脚本缺少去重后的位置参数 %q", fragment)
+		}
+	})
+}
+
+func TestGeneratedScriptsQuoteRiskyValues(t *testing.T) {
+	spec := Spec{
+		Name:        "tct",
+		Description: "工具 $(echo PWNED)\n第二行",
+		Commands: []Command{
+			{
+				Name: "run",
+				Flags: []Flag{
+					{Name: "mode", TakesValue: true, Values: []string{"$(echo PWNED)", "%self", "a'b", "x y"}},
+				},
+			},
+		},
+	}
+	t.Run("bash", func(t *testing.T) {
+		script, err := Generate("bash", spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertScriptSyntax(t, "bash", script)
+		got := runBashCompletion(t, script, "tct", "run", "--mode=")
+		want := []string{"--mode=$(echo PWNED)", "--mode=%self", "--mode=a'b", "--mode=x y"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("补全结果 %v，期望 %v", got, want)
+		}
+	})
+	t.Run("zsh", func(t *testing.T) {
+		script, err := Generate("zsh", spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertScriptSyntax(t, "zsh", script)
+		got := runZshCompletion(t, script, "tct", "run", "--mode=")
+		want := []string{"--mode=$(echo PWNED)", "--mode=%self", "--mode=a'b", "--mode=x y"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("补全结果 %v，期望 %v", got, want)
+		}
+	})
+	t.Run("fish", func(t *testing.T) {
+		script, err := Generate("fish", spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertScriptSyntax(t, "fish", script)
+		shellPath, err := exec.LookPath("fish")
+		if err != nil {
+			t.Skip("环境没有 fish，跳过")
+		}
+		probe := script + "\ncomplete -C 'tct run --mode '\n"
+		output, err := exec.Command(shellPath, "--no-config", "-c", probe).CombinedOutput()
+		if err != nil {
+			t.Fatalf("fish 运行补全失败：%v\n%s", err, output)
+		}
+		got := strings.Split(strings.TrimSpace(string(output)), "\n")
+		want := []string{"$(echo PWNED)", "%self", "a'b", "x y"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("补全结果 %v，期望 %v", got, want)
+		}
+	})
+	t.Run("powershell", func(t *testing.T) {
+		script, err := Generate("powershell", spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, fragment := range []string{
+			"'$(echo PWNED)'",
+			"'%self'",
+			"'a''b'",
+			"'x y'",
+			"# 工具 $(echo PWNED) 第二行\n",
+		} {
+			if !strings.Contains(script, fragment) {
+				t.Errorf("PowerShell 脚本缺少转义片段 %q", fragment)
+			}
+		}
+	})
+}
+
+func runBashCompletion(t *testing.T, script string, words ...string) []string {
+	t.Helper()
+	shellPath, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("环境没有 bash，跳过")
+	}
+	path := filepath.Join(t.TempDir(), "tct.bash")
+	if err := os.WriteFile(path, []byte(script), 0o600); err != nil {
+		t.Fatalf("写入脚本失败：%v", err)
+	}
+	probe := "COMP_WORDS=(" + strings.Join(quoteAll(words), " ") + ")\nCOMP_CWORD=$((${#COMP_WORDS[@]}-1))\nCOMPREPLY=()\n_tct\nprintf '%s\\n' \"${COMPREPLY[@]}\"\n"
+	output, err := exec.Command(shellPath, "-c", "source \"$1\"\n"+probe, "bash", path).CombinedOutput()
+	if err != nil {
+		t.Fatalf("bash 运行补全函数失败：%v\n%s", err, output)
+	}
+	trimmed := strings.TrimSpace(string(output))
+	if trimmed == "" {
+		return nil
+	}
+	return strings.Split(trimmed, "\n")
+}
+
+func runZshCompletion(t *testing.T, script string, words ...string) []string {
+	t.Helper()
+	shellPath, err := exec.LookPath("zsh")
+	if err != nil {
+		t.Skip("环境没有 zsh，跳过")
+	}
+	probe := "compdef() { : }\n" + script + `
+compadd() { print -r -- "${@[-1]}" }
+_arguments() { print -r -- "arguments:$*" }
+_describe() { print -r -- "describe:$*" }
+run() {
+    words=("$@")
+    CURRENT=${#words}
+    __tct_commands=()
+    _tct
+}
+` + "run " + strings.Join(quoteAll(words), " ") + "\n"
+	output, err := exec.Command(shellPath, "-f", "-c", probe).CombinedOutput()
+	if err != nil {
+		t.Fatalf("zsh 运行补全函数失败：%v\n%s", err, output)
+	}
+	trimmed := strings.TrimSpace(string(output))
+	if trimmed == "" {
+		return nil
+	}
+	return strings.Split(trimmed, "\n")
 }
 
 // assertScriptSyntax 用真实 shell 校验脚本语法，shell 不存在时跳过。

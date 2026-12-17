@@ -253,7 +253,14 @@ func TestServeCancellationClosesIdleConnection(t *testing.T) {
 			},
 		})
 	}()
-	address := <-ready
+	var address net.Addr
+	select {
+	case address = <-ready:
+	case err := <-done:
+		t.Fatalf("Serve 启动失败：%v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("等待 Serve 就绪超时")
+	}
 	connection, err := net.Dial("tcp", address.String())
 	if err != nil {
 		t.Fatal(err)

@@ -6,7 +6,6 @@ import (
 	"maps"
 	"slices"
 	"strings"
-	"text/tabwriter"
 
 	"github.com/hangone/TempCloudTunnel/internal/completion"
 	"github.com/hangone/TempCloudTunnel/internal/config"
@@ -48,7 +47,7 @@ var (
 	remoteSSHFlags  = []flagSpec{
 		sshBindFlag,
 		{Name: "accept-new-host-key", Description: "记录首次连接的主机键，默认开启"},
-		{Name: "wait-timeout", Value: "DURATION", Default: "12m", Description: "等待实例就绪的时间"},
+		{Name: "wait-timeout", Value: "DURATION", Default: "12m", Description: "等待实例创建和 SSH 就绪的时间"},
 	}
 )
 
@@ -72,6 +71,7 @@ var commandSpecs = []commandSpec{
 		Flags: []flagSpec{
 			{Name: "secret-id", Value: "ID", Description: "腾讯云 SecretId"},
 			{Name: "secret-key", Value: "KEY", Description: "腾讯云 SecretKey"},
+			{Name: "token", Value: "TOKEN", Description: "腾讯云临时凭据 Token"},
 			{Name: "force", Description: "覆盖已有凭据文件，并把配置文件重置为默认值"},
 			{Name: "skip-verify", Description: "跳过凭据验证"},
 			{Name: "non-interactive", Description: "不读取提示，缺少参数时报错"},
@@ -99,7 +99,7 @@ var commandSpecs = []commandSpec{
 			maxHourlyFlag,
 			{Name: "ttl", Value: "DURATION", Description: "实例存活时间，例如 30m、2h、8h"},
 			{Name: "bandwidth", Value: "MBPS", Default: "10", Description: "公网出带宽，单位 Mbps"},
-			{Name: "ssh-source", Value: "SOURCE", Default: "auto", Description: "安全组 SSH 来源，auto 或 IPv4/CIDR"},
+			{Name: "ssh-source", Value: "SOURCE", Default: defaultSSHSource, Description: "安全组 SSH 来源，0.0.0.0/0 全开放，支持 auto 或 IPv4/CIDR"},
 			{Name: "security-group-id", Value: "ID", Description: "复用安全组，需要 --region"},
 			{Name: "name", Value: "NAME", Default: "TempCloudTunnel", Description: "实例名称，自动追加 TempCloudTunnel- 前缀"},
 			listenHostFlag,
@@ -108,7 +108,7 @@ var commandSpecs = []commandSpec{
 			{Name: "ssh-port", Value: "PORT", Default: "22", Description: "SSH 端口"},
 			sshBindFlag,
 			{Name: "accept-new-host-key", Description: "首次连接时记录 SSH 主机键，默认开启"},
-			{Name: "wait-timeout", Value: "DURATION", Default: "12m", Description: "等待实例和代理就绪的时间"},
+			{Name: "wait-timeout", Value: "DURATION", Default: "12m", Description: "等待实例公网 IP、SSH 就绪和代理启动的总时长"},
 			{Name: "dry-run", Description: "只选择候选机型，不创建资源"},
 			{Name: "no-proxy", Description: "创建实例但不启动本地 SOCKS5"},
 		},
@@ -165,7 +165,7 @@ var commandSpecs = []commandSpec{
 			"tct exec --timeout 30s -- curl -s https://api.ipify.org",
 		},
 		Flags: slices.Concat([]flagSpec{
-			{Name: "stream", Description: "实时转发 stdout 和 stderr"},
+			{Name: "stream", Description: "实时转发 stdout 和 stderr，优先于 JSON 输出"},
 			{Name: "timeout", Value: "DURATION", Description: "远程命令超时，例如 30s、5m"},
 		}, remoteSSHFlags),
 	},
@@ -222,7 +222,7 @@ var commandSpecs = []commandSpec{
 		},
 	},
 	{Name: "commands", Category: "集成", Summary: "输出机器可读命令目录",
-		Description: "输出所有命令、参数、示例和错误提示，供 Agent 构建调用。",
+		Description: "输出所有命令、参数、示例和退出码，供 Agent 构建调用。",
 		Usage:       "tct commands",
 		Examples:    []string{"tct commands", "tct commands | jq '.data.commands[].name'"},
 	},
@@ -255,7 +255,7 @@ var commandSpecs = []commandSpec{
 			"tct commands | jq '.data.mcp.tools'",
 		},
 		Flags: []flagSpec{
-			{Name: "print-config", Value: "CLIENT", Description: "打印客户端配置，可选 codex、claude、claude-code、cursor、vscode"},
+			{Name: "print-config", Value: "CLIENT", Description: "打印客户端配置，可选 codex、claude（claude-desktop、claude_desktop）、claude-code、cursor、vscode（vs-code）"},
 		},
 	},
 	{Name: "help", Category: "入门", Summary: "显示命令帮助",
@@ -295,78 +295,91 @@ func findCommandSpec(name string) *commandSpec {
 }
 
 func printHelp(writer io.Writer) {
-	fmt.Fprint(writer, `TempCloudTunnel 使用腾讯云抢占式 CVM 提供本机 SOCKS5 代理。
-
-用法：
-  tct [全局选项] COMMAND [命令选项]
-  tct help COMMAND
-  tct --version
-
-`)
-	table := tabwriter.NewWriter(writer, 0, 0, 2, ' ', 0)
-	for _, category := range []string{"入门", "实例", "运行", "远程", "诊断", "配置", "集成"} {
-		fmt.Fprintln(table, category)
-		for _, spec := range commandSpecs {
-			if spec.Category == category {
-				fmt.Fprintf(table, "  tct %s\t%s\n", spec.Name, spec.Summary)
-			}
-		}
-		fmt.Fprintln(table)
+	page := newHelpPage(writer)
+	page.title()
+	page.line("用法：tct [全局选项] COMMAND [命令选项]", "tct help up 查看参数和示例")
+	fmt.Fprintln(writer, "  tct --version\n\n入门")
+	page.line("  tct 或 tct tui 打开交互面板", "tct guide 教程  tct help guide 目录")
+	fmt.Fprintln(writer)
+	page.task("选型创建", "regions", "plan", "up")
+	page.task("管理代理", "status", "env", "stop", "restart")
+	page.task("远程执行", "shell", "exec")
+	page.task("排查问题", "doctor", "check", "logs")
+	page.task("管理实例", "list", "reap", "terminate")
+	page.task("配置接入", "completion", "config", "commands", "mcp", "skill")
+	fmt.Fprintln(writer, "\n常用流程：")
+	steps := textRows{{"tct quickstart", "只预览步骤，首次创建前用 tct init 配置凭据"}}
+	if page.width < 70 {
+		steps = textRows{{"tct quickstart", "只预览步骤"}, {"tct init", "配置腾讯云凭据"}}
 	}
-	_ = table.Flush()
-	printGlobalFlags(writer)
-	fmt.Fprint(writer, `
-常用流程：
-  tct quickstart           查看首次使用步骤，不创建资源
-  tct quickstart --yes     确认后一次完成配置、创建和出口检查
-  tct init                 只配置腾讯云凭据
-  tct up --ttl 2h          创建实例并启动 SOCKS5
-  eval "$(tct env)"        在当前 shell 启用代理
-  tct check                验证出口 IP
-  tct down                 停止并清理资源
-
-`)
-	fmt.Fprintln(writer, "在终端里直接运行时默认输出中文表格和状态面板，写入管道或文件时默认输出 JSON。加 --text 强制文本，加 --json 强制 JSON，--output auto|text|json 可以临时切换格式。`env` 输出 shell 脚本，`completion` 输出补全脚本，`guide` 和 `help` 输出说明文本。Agent 调用时显式加 --json，也可先运行 tct commands 获取命令目录。")
-	fmt.Fprintln(writer, "教程：tct guide，文档：docs/tutorial.md、docs/agent-integration.md、docs/mcp.md")
+	page.rows(append(steps, textRows{
+		{"tct quickstart --yes", "创建并按秒计费"},
+		{`eval "$(tct env)"`, "启用代理"},
+		{"tct down", "停止并清理资源"},
+	}...))
+	fmt.Fprintln(writer)
+	if page.width < 80 {
+		fmt.Fprintln(writer, "默认终端显示中文，管道和文件用 JSON。")
+		fmt.Fprintln(writer, "env 和 completion 输出脚本。\nguide 和 help 输出说明文本。")
+	} else {
+		fmt.Fprintln(writer, "在终端里直接运行时默认输出中文表格和状态面板。写入管道或文件时默认输出 JSON。")
+		fmt.Fprintln(writer, "`env` 输出 shell 脚本  `completion` 输出补全脚本  `guide` 和 `help` 输出说明文本")
+	}
+	page.globalFlags()
 }
 
 func printWelcome(writer io.Writer) {
-	fmt.Fprintln(writer, `TempCloudTunnel 用腾讯云抢占式实例创建临时 SOCKS5 代理、SSH shell 和远程命令通道。
-
-第一次使用，先看一遍流程：
-  tct quickstart
-  tct tui
-
-确认无误后执行：
-  tct quickstart --yes
-这会创建按秒计费的抢占式实例。任务结束运行 tct down 停止计费。
-
-代理创建成功后，在当前终端启用：
-  eval "$(tct env)"
-  tct check
-
-查看完整教程：tct guide
-查看命令帮助：tct help
-安装 Agent Skill：tct skill install --client codex
-给 AI 或脚本读取：tct commands --json，或运行 tct mcp`)
+	page := newHelpPage(writer)
+	page.title()
+	fmt.Fprintln(writer, "终端里运行 tct 或 tct tui 打开交互面板。")
+	fmt.Fprintln(writer, "\n第一次使用")
+	page.rows(textRows{
+		{"tct quickstart", "只预览创建步骤"},
+		{"tct init", "配置腾讯云凭据"},
+		{"tct plan", "查看机型和小时价"},
+	})
+	fmt.Fprintln(writer, "\n创建和清理")
+	fmt.Fprintln(writer, "  实例按秒计费，公网流量另计。")
+	page.rows(textRows{
+		{"tct quickstart --yes", "创建，默认 " + defaultQuickstartTTL},
+		{`eval "$(tct env)"`, "Bash/Zsh 启用"},
+		{"tct check", "验证出口 IP"},
+		{"tct down", "停止并清理资源"},
+	})
+	fmt.Fprintln(writer, "\n查看帮助")
+	page.rows(textRows{
+		{"tct guide", "快速开始"},
+		{"tct help", "按任务找命令"},
+		{"tct help up", "参数和示例"},
+		{"tct skill install --help", "安装 Skill"},
+	})
 }
 
-func printGlobalFlags(writer io.Writer) {
-	fmt.Fprintln(writer, "全局选项：")
-	renderFlags(writer, globalFlags)
-}
-
-func printOptions(writer io.Writer, flags []flagSpec) {
-	if len(flags) > 0 {
-		fmt.Fprintln(writer, "\n选项：")
-		renderFlags(writer, flags)
+func (page helpPage) options(command string, flags []flagSpec) {
+	if len(flags) == 0 {
+		return
 	}
-}
-
-func printExamples(writer io.Writer, examples []string) {
-	if len(examples) > 0 {
-		fmt.Fprintf(writer, "\n示例：\n  %s\n", strings.Join(examples, "\n  "))
+	if command != "up" {
+		page.flags("命令选项", flags)
+		return
 	}
+	var cost, instance, proxy, ssh []flagSpec
+	for _, flag := range flags {
+		switch flag.Name {
+		case "ttl", "max-hourly", "dry-run":
+			cost = append(cost, flag)
+		case "listen-host", "listen-port", "no-proxy":
+			proxy = append(proxy, flag)
+		case "ssh-source", "security-group-id", "ssh-user", "ssh-port", "ssh-bind-address", "accept-new-host-key", "wait-timeout":
+			ssh = append(ssh, flag)
+		default:
+			instance = append(instance, flag)
+		}
+	}
+	page.flags("预算和时限", cost)
+	page.flags("实例和地域", instance)
+	page.flags("本地代理", proxy)
+	page.flags("SSH 和安全组", ssh)
 }
 
 func printCommandHelp(writer io.Writer, name string) {
@@ -383,28 +396,125 @@ func printCommandHelpFor(writer io.Writer, name, subcommand string) {
 		printSubcommandHelp(writer, spec, subcommand)
 		return
 	}
-	fmt.Fprintf(writer, "tct %s\n\n%s\n\n用法：\n  %s\n", spec.Name, spec.Description, spec.Usage)
-	printOptions(writer, spec.Flags)
-	printExamples(writer, spec.Examples)
-	fmt.Fprintln(writer)
-	printGlobalFlags(writer)
-	fmt.Fprintln(writer)
+	page := newHelpPage(writer)
+	usage := spec.Usage
+	switch name {
+	case "guide":
+		usage = "tct guide [主题]"
+	case "config":
+		usage = "tct config 操作 [键] [值]"
+	case "completion":
+		usage = "tct completion SHELL"
+	case "terminate":
+		usage = "tct terminate [选项]"
+	case "exec":
+		usage = "tct exec [选项] -- CMD [ARG...]"
+	}
+	fmt.Fprintf(writer, "用法：%s\n", usage)
+	examples := spec.Examples
+	switch name {
+	case "guide":
+		fmt.Fprintln(writer, "直接运行 tct guide 打开快速开始。\n\n"+guideIndex)
+		examples = nil
+	case "quickstart":
+		page.line("默认只预览步骤。", "首次使用先运行 tct init 配置凭据。")
+		page.line("加 --yes 创建实例并检查出口。", "实例按秒计费，公网流量另计。")
+		examples = []string{"tct quickstart --ttl 30m", "tct quickstart --ttl 30m --yes", `eval "$(tct env)"`, "tct down"}
+	case "tui":
+		fmt.Fprintln(writer, "交互终端里运行 tct 打开面板。")
+		page.line("上下键选择，回车执行。", "按 ? 查看帮助，按 q 退出。")
+		fmt.Fprintln(writer, "\n快捷键")
+		page.rows(textRows{
+			{"准备", "i 配置凭据  p 查价  v 诊断"},
+			{"创建", "n 选时长，左右调整，n 确认"},
+			{"检查", "r 刷新  c 检查出口  l 查看日志"},
+			{"代理", "x 暂停本地代理  u 恢复"},
+			{"远程", "s 打开 SSH shell"},
+			{"清理", "d 核对实例，再按 d 销毁"},
+		})
+		fmt.Fprintln(writer, "  Esc 取消操作。暂停代理后实例仍计费。")
+		fmt.Fprintln(writer, "\n读取面板快照\n  tct tui --json")
+		examples = nil
+	case "init":
+		page.line("验证腾讯云凭据，以 0600 权限保存到", "~/.config/tct/credentials.json")
+		examples = []string{"tct init", "tct guide credentials"}
+	case "up":
+		page.line("复用实例或创建按秒计费的实例。", "默认启动本地 SOCKS5 代理。")
+		page.line("用 --ttl 设置回收时间。", "任务结束运行 tct down。")
+		examples = []string{"tct up --dry-run", "tct up --ttl 2h --max-hourly 0.08"}
+	case "plan":
+		page.line("只查询抢占式机型。", "按小时价、库存和地域排序。")
+	case "status":
+		fmt.Fprintln(writer, "查看实例、代理地址和自动回收时间。")
+	case "list":
+		page.line("列出本地记录和云端托管实例。", "orphan 表示仅在云端找到的实例。")
+	case "stop":
+		page.line("只停本地代理，云实例继续计费。", "运行 tct restart 恢复代理。")
+	case "restart":
+		fmt.Fprintln(writer, "用已有实例重启本地 SOCKS5 代理。")
+	case "down":
+		page.line("停止本地代理，终止当前实例。", "同时删除本次创建的安全组。")
+	case "terminate":
+		page.line("按地域和实例 ID 终止实例。", "实例须带 ManagedBy=tct 标签。")
+		fmt.Fprintln(writer, "必填项  --region  --instance-id  --yes")
+		if displayWidth(examples[0])+2 > page.width {
+			examples = []string{strings.Replace(examples[0], " --instance-id", " \\\n    --instance-id", 1)}
+		}
+	case "reap":
+		fmt.Fprintln(writer, "终止超过 TTL 的实例并停止代理。")
+		examples = []string{"tct reap --dry-run", "tct reap"}
+	case "shell":
+		page.line("打开交互式 SSH shell。", "按需创建计费实例。")
+	case "check":
+		fmt.Fprintln(writer, "通过本地 SOCKS5 代理验证出口 IP。")
+		examples = []string{"tct check", "tct check --timeout 10s"}
+	case "env":
+		fmt.Fprintln(writer, "在当前 shell 启用代理环境变量。")
+	case "logs":
+		page.line("查看最近的代理日志。", "--follow 优先于 --json，输出文本流。")
+		examples = []string{"tct logs --lines 50", "tct logs --follow"}
+	case "doctor":
+		page.line("检查环境、凭据、代理和端口。", "ready 表示环境就绪。")
+	case "regions":
+		fmt.Fprintln(writer, "列出账号可用的腾讯云地域。")
+	case "config":
+		page.line("管理 ~/.config/tct/config.json。", "运行 tct help config get 查看配置键。")
+		fmt.Fprintln(writer, "\n可用操作")
+		page.rows(textRows{{"path", "查看路径"}, {"show", "查看配置"}, {"get KEY", "读取配置"}, {"set KEY VALUE", "修改配置"}, {"init", "重置为默认值"}})
+		examples = []string{"tct config get listen_port", "tct config set max_hourly 0.08"}
+	case "completion":
+		page.line("生成 shell 补全脚本。", "支持 bash、zsh、fish、powershell、pwsh")
+		examples = []string{"tct completion zsh > ~/.zfunc/_tct", "tct completion fish | source"}
+	case "commands":
+		fmt.Fprintln(writer, "查看命令、选项、示例和退出码。")
+		examples = []string{"tct commands --json", "tct guide agent"}
+	case "skill":
+		page.line("查看和安装 Agent Skill。", "运行 tct help skill install 查看选项。")
+		examples = []string{"tct skill show", "tct skill path", "tct skill install --client codex"}
+	case "exec":
+		page.line("在实例上执行 -- 后的命令。", "保留远端退出码、stdout 和 stderr。")
+		examples = spec.Examples[:3]
+	case "mcp":
+		page.line("启动 MCP stdio 服务。", "运行 tct guide mcp 查看客户端配置。")
+		page.line("  codex claude claude-desktop", "claude_desktop claude-code", "cursor vscode vs-code")
+		examples = spec.Examples[:2]
+	case "help":
+		fmt.Fprintln(writer, "查看命令或子命令的参数和示例。")
+		examples = spec.Examples[:3]
+	}
 	if spec.Destructive {
-		fmt.Fprintln(writer, "这个命令会终止或删除云资源。执行前确认实例 ID 和地域。")
+		fmt.Fprintln(writer, "清理云资源前请核对实例 ID 和地域。")
 	}
 	if spec.RequiresCloud {
-		fmt.Fprintln(writer, "这个命令需要腾讯云凭据，可先用 tct init 配置。")
+		fmt.Fprintln(writer, "首次使用请运行 tct init 配置云凭据。")
 	}
-	if spec.Interactive {
-		if spec.Name == "tui" {
-			fmt.Fprintln(writer, "这个命令需要交互式终端。面板按键：n 创建，r 刷新，c 检查出口，s 打开 shell，l 查看日志，d 销毁，q 退出。脚本读取状态请使用 tct tui --json。")
-		} else {
-			fmt.Fprintln(writer, "这个命令需要交互式终端。脚本请使用 tct exec。")
-		}
+	if spec.Interactive && name != "tui" {
+		fmt.Fprintln(writer, "需要交互式终端。脚本请用 tct exec。")
 	}
-	if spec.Name == "quickstart" {
-		fmt.Fprintln(writer, "默认只显示步骤，不访问腾讯云。加 --yes 会创建按秒计费的抢占式实例，小时价不含公网流量。")
-	}
+	page.examples(examples)
+	page.options(name, spec.Flags)
+	fmt.Fprintln(writer)
+	page.globalFlags()
 }
 
 func printSubcommandHelp(writer io.Writer, spec *commandSpec, subcommand string) {
@@ -413,11 +523,41 @@ func printSubcommandHelp(writer io.Writer, spec *commandSpec, subcommand string)
 		fmt.Fprintf(writer, "未知子命令：%s %s。\n运行 tct help %s 查看可用操作。\n", spec.Name, subcommand, spec.Name)
 		return
 	}
-	fmt.Fprintf(writer, "tct %s %s\n\n%s\n\n用法：\n  %s\n", spec.Name, sub.Name, sub.Description, sub.Usage)
-	printExamples(writer, sub.Examples)
-	printOptions(writer, sub.Flags)
+	page := newHelpPage(writer)
+	fmt.Fprintf(writer, "用法：%s\n", sub.Usage)
+	examples := sub.Examples
+	switch spec.Name + " " + sub.Name {
+	case "config get":
+		fmt.Fprintln(writer, "读取一个配置键。可用键如下。")
+		keys := configKeys()
+		page.line("  "+keys[0], keys[1:]...)
+	case "config set":
+		page.line("校验并写入配置。", "传空字符串可清除 region 或 ttl。")
+	case "skill install":
+		page.line("默认保留已有的 SKILL.md。", "加 --force 覆盖。")
+		examples = []string{"tct skill install", "tct skill install --client claude", "tct skill install --project"}
+	case "guide quickstart":
+		fmt.Fprintln(writer, "配置凭据、创建代理和清理资源。")
+	case "guide credentials":
+		fmt.Fprintln(writer, "核对 CAM 权限和凭据读取顺序。")
+	case "guide agent":
+		fmt.Fprintln(writer, "查看 JSON 契约、退出码和成本规则。")
+	case "guide mcp":
+		fmt.Fprintln(writer, "查看 MCP 客户端配置和工具清单。")
+	case "guide skill":
+		fmt.Fprintln(writer, "给 Codex、Claude Code 或项目安装 Skill。")
+	case "guide troubleshooting":
+		fmt.Fprintln(writer, "按错误码排查常见问题。")
+	default:
+		fmt.Fprintln(writer, sub.Description)
+	}
+	if spec.Name == "guide" {
+		fmt.Fprintln(writer, "运行 tct help guide 查看全部主题。")
+	}
+	page.examples(examples)
+	page.options(spec.Name, sub.Flags)
 	fmt.Fprintln(writer)
-	printGlobalFlags(writer)
+	page.globalFlags()
 }
 
 type subcommandSpec struct {
@@ -514,34 +654,12 @@ func configKeys() []string {
 	return config.Keys()
 }
 
-func renderFlags(writer io.Writer, flags []flagSpec) {
-	table := tabwriter.NewWriter(writer, 0, 0, 2, ' ', 0)
-	for _, flag := range flags {
-		name := "--" + flag.Name
-		if flag.Short != "" {
-			name += "，-" + flag.Short
-		}
-		if flag.Value != "" {
-			name += " " + flag.Value
-		}
-		description := flag.Description
-		if flag.Default != "" {
-			description += "（默认 " + flag.Default + "）"
-		}
-		fmt.Fprintf(table, "  %s\t%s\n", name, description)
-	}
-	_ = table.Flush()
-}
-
 func commandCatalog() map[string]any {
 	commands := make([]any, 0, len(commandSpecs))
 	for _, spec := range commandSpecs {
 		flags := make([]any, 0, len(spec.Flags))
 		for _, flag := range spec.Flags {
-			flags = append(flags, map[string]any{
-				"name": flag.Name, "value": flag.Value,
-				"default": flag.Default, "description": flag.Description,
-			})
+			flags = append(flags, flagCatalogEntry(flag))
 		}
 		commands = append(commands, map[string]any{
 			"name": spec.Name, "summary": spec.Summary, "category": spec.Category,
@@ -554,20 +672,24 @@ func commandCatalog() map[string]any {
 	for name, subs := range subcommandSpecs {
 		entries := make([]any, 0, len(subs))
 		for _, sub := range subs {
-			entries = append(entries, map[string]any{
+			entry := map[string]any{
 				"name": sub.Name, "description": sub.Description,
 				"usage": sub.Usage, "examples": sub.Examples,
-			})
+			}
+			if len(sub.Flags) > 0 {
+				subFlags := make([]any, 0, len(sub.Flags))
+				for _, flag := range sub.Flags {
+					subFlags = append(subFlags, flagCatalogEntry(flag))
+				}
+				entry["flags"] = subFlags
+			}
+			entries = append(entries, entry)
 		}
 		subcommands[name] = entries
 	}
 	flags := make([]any, 0, len(globalFlags))
 	for _, flag := range globalFlags {
-		entry := map[string]any{"name": flag.Name, "value": flag.Value}
-		if flag.Short != "" {
-			entry["short"] = flag.Short
-		}
-		flags = append(flags, entry)
+		flags = append(flags, flagCatalogEntry(flag))
 	}
 	return map[string]any{
 		"name": "tct", "version": version, "description": "腾讯云抢占式 CVM 低价 SOCKS5 代理工具",
@@ -585,6 +707,17 @@ func commandCatalog() map[string]any {
 			"resources": []string{"tct://status", "tct://commands", "tct://state", "tct://skill"},
 		},
 	}
+}
+
+func flagCatalogEntry(flag flagSpec) map[string]any {
+	entry := map[string]any{
+		"name": flag.Name, "value": flag.Value,
+		"default": flag.Default, "description": flag.Description,
+	}
+	if flag.Short != "" {
+		entry["short"] = flag.Short
+	}
+	return entry
 }
 
 // mcpToolNames 从真实注册的 MCP 工具提取名称，保证 commands 目录与实现一致。
@@ -614,21 +747,24 @@ func sortedCommandNames() []string {
 func completionFlags(command string, flags []flagSpec) []completion.Flag {
 	result := make([]completion.Flag, len(flags))
 	for index, flag := range flags {
-		result[index] = completion.Flag{Name: flag.Name, Description: flag.Description, TakesValue: flag.Value != ""}
+		result[index] = completion.Flag{
+			Name: flag.Name, Short: flag.Short,
+			Description: flag.Description, TakesValue: flag.Value != "",
+		}
 		switch {
-		case command == "":
-			continue
+		case flag.Name == "output":
+			result[index].Values = []string{"auto", "json", "text"}
+		case flag.Name == "color":
+			result[index].Values = []string{"auto", "always", "never"}
 		case command == "env" && flag.Name == "shell":
 			result[index].Values = []string{"sh", "bash", "zsh", "fish", "powershell", "pwsh"}
 		case command == "mcp" && flag.Name == "print-config":
 			result[index].Values = []string{"codex", "claude", "claude-code", "cursor", "vscode"}
 		case command == "skill" && flag.Name == "client":
 			result[index].Values = []string{"codex", "claude", "agents"}
-		case flag.Name == "output":
-			result[index].Values = []string{"auto", "json", "text"}
-		case flag.Name == "color":
-			result[index].Values = []string{"auto", "always", "never"}
-		default:
+		}
+		result[index].Values = append([]string(nil), result[index].Values...)
+		if result[index].Values == nil {
 			result[index].Values = []string{}
 		}
 	}
@@ -641,6 +777,15 @@ func completionSpec() completion.Spec {
 		commands[index] = completion.Command{
 			Name: spec.Name, Description: spec.Summary, Arguments: spec.Arguments,
 			Flags: completionFlags(spec.Name, spec.Flags), Subcommands: completionSubcommands(spec),
+		}
+		switch spec.Name {
+		case "mcp":
+			commands[index].SkipGlobalFlags = true
+			commands[index].Flags = completionFlags(spec.Name, append(
+				slices.Clone(spec.Flags), selectedFlags(globalFlags, "config", "state-dir", "credentials", "text", "json")...))
+		case "completion":
+			commands[index].SkipGlobalFlags = true
+			commands[index].Flags = completionFlags(spec.Name, selectedFlags(globalFlags, "text", "json"))
 		}
 	}
 	return completion.Spec{
@@ -657,7 +802,23 @@ func completionSubcommands(spec commandSpec) []completion.Command {
 		if spec.Name == "config" && (sub.Name == "get" || sub.Name == "set") {
 			arguments = configKeys()
 		}
-		subcommands = append(subcommands, completion.Command{Name: sub.Name, Description: sub.Description, Arguments: arguments})
+		subcommands = append(subcommands, completion.Command{
+			Name: sub.Name, Description: sub.Description, Arguments: arguments,
+			Flags: completionFlags(spec.Name, sub.Flags),
+		})
 	}
 	return subcommands
+}
+
+func selectedFlags(flags []flagSpec, names ...string) []flagSpec {
+	selected := make([]flagSpec, 0, len(names))
+	for _, name := range names {
+		for _, flag := range flags {
+			if flag.Name == name {
+				selected = append(selected, flag)
+				break
+			}
+		}
+	}
+	return selected
 }

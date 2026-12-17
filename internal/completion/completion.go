@@ -24,6 +24,8 @@ type Command struct {
 	Arguments   []string
 	Flags       []Flag
 	Subcommands []Command
+	// SkipGlobalFlags 为 true 时，该命令的补全候选只包含自身 Flags。
+	SkipGlobalFlags bool
 }
 
 // Spec 描述一个完整的命令行程序。
@@ -64,9 +66,12 @@ func Generate(shell string, spec Spec) (string, error) {
 	if name == "pwsh" {
 		name = ShellPowerShell
 	}
-	output := script{Spec: spec, enums: make(map[string][]string)}
+	output := script{Spec: spec, enums: make(map[string]map[string][]string)}
 	if name == ShellZsh {
 		output.printf("#compdef %s\n", spec.Name)
+	}
+	if description := strings.TrimSpace(singleLine(spec.Description)); description != "" {
+		output.printf("# %s\n", description)
 	}
 	output.printf("# 由 %s 生成，请勿手工修改。\n# 重新生成：%s completion %s\n#\n", spec.Name, spec.Name, name)
 	output.add(Command{Name: spec.Name, Flags: spec.GlobalFlags, Subcommands: spec.Commands}, "", "", nil)
@@ -78,7 +83,7 @@ func Generate(shell string, spec Spec) (string, error) {
 	case ShellPowerShell:
 		output.powerShell()
 	default:
-		return "", &Error{CodeShellUnsupported, fmt.Sprintf("不支持的 shell %q：可选 bash、zsh、fish、powershell。", shell)}
+		return "", &Error{CodeShellUnsupported, fmt.Sprintf("不支持的 shell %q：可选 bash、zsh、fish、powershell、pwsh。", shell)}
 	}
 	return output.String(), nil
 }
@@ -87,7 +92,7 @@ type script struct {
 	strings.Builder
 	Spec
 	nodes []node
-	enums map[string][]string
+	enums map[string]map[string][]string
 }
 
 func (out *script) printf(format string, args ...any) { fmt.Fprintf(out, format, args...) }
@@ -102,18 +107,30 @@ type node struct {
 }
 
 func (out *script) add(command Command, path, parent string, globals []Flag) {
-	current := node{Command: command, path: path, parent: parent, flags: slices.Concat(globals, command.Flags)}
-	for _, child := range command.Subcommands {
-		current.positional = append(current.positional, child.Name)
+	if command.SkipGlobalFlags {
+		globals = nil
 	}
-	current.positional = append(current.positional, command.Arguments...)
-	for index, flag := range current.flags {
+	current := node{Command: command, path: path, parent: parent, flags: slices.Concat(globals, command.Flags)}
+	childNames := make([]string, 0, len(command.Subcommands))
+	for _, child := range command.Subcommands {
+		childNames = append(childNames, child.Name)
+		current.positional = appendUnique(current.positional, child.Name)
+	}
+	current.Arguments = nil
+	for _, argument := range command.Arguments {
+		if slices.Contains(childNames, argument) {
+			continue
+		}
+		current.Arguments = appendUnique(current.Arguments, argument)
+		current.positional = appendUnique(current.positional, argument)
+	}
+	for _, flag := range current.flags {
 		for _, token := range flag.tokens() {
 			current.options = appendUnique(current.options, token)
 			if flag.TakesValue {
 				current.valueFlags = appendUnique(current.valueFlags, token)
-				if index >= len(globals) && len(flag.Values) > 0 {
-					out.enums[token] = appendUnique(out.enums[token], flag.Values...)
+				if len(flag.Values) > 0 {
+					out.addEnum(path, token, flag.Values)
 				}
 			}
 		}
@@ -123,6 +140,15 @@ func (out *script) add(command Command, path, parent string, globals []Flag) {
 	for _, child := range command.Subcommands {
 		out.add(child, strings.TrimPrefix(path+" "+child.Name, " "), command.Name, out.GlobalFlags)
 	}
+}
+
+func (out *script) addEnum(path, token string, values []string) {
+	scope := out.enums[path]
+	if scope == nil {
+		scope = make(map[string][]string)
+		out.enums[path] = scope
+	}
+	scope[token] = appendUnique(scope[token], values...)
 }
 
 func (flag Flag) tokens() []string {

@@ -23,6 +23,9 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	if len(args) > 0 && args[0] == "__watchdog" {
 		return runWatchdog(args[1:])
 	}
+	if len(args) == 0 && writerIsTerminal(stdout) && term.IsTerminal(int(os.Stdin.Fd())) && os.Getenv("TERM") != "dumb" {
+		args = []string{"tui"}
+	}
 	original := args
 	args, hoistErr := hoistGlobalFlags(args)
 	if hoistErr != nil {
@@ -49,7 +52,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 
 	command := args[0]
 	if !commandNames[command] {
-		return renderFailure(stdout, "", fail("ARGUMENT_INVALID", "未知命令：%s。运行 tct --help 查看命令列表。", command), requestedTextOutput(args, stdout))
+		return renderFailure(stdout, "", unknownCommand(command), requestedTextOutput(args, stdout))
 	}
 	flags := args[1:]
 	request := scanRequest(flags)
@@ -71,7 +74,13 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	}
 	isTerminal := writerIsTerminal(stdout)
 	options.Text = shouldUseText(options, isTerminal)
-	if hint := outputModeHint(options, isTerminal); hint != "" {
+	if !isTerminal && !options.Text && options.OutputMode == "auto" {
+		options.OutputMode = "json"
+	}
+	failCommand := func(problem *Error) int {
+		return renderCommandFailure(stdout, command, problem, options)
+	}
+	if hint := outputModeHint(options, isTerminal); hint != "" && command != "tui" {
 		fmt.Fprintln(stderr, hint)
 	}
 	switch command {
@@ -81,31 +90,29 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return renderCommandCatalog(stdout, options)
 	case "skill":
 		return runSkillCommand(options, stdout)
-	case "shell", "tui":
+	case "shell":
 		if !term.IsTerminal(int(os.Stdin.Fd())) {
-			if command == "shell" {
-				return renderFailure(stdout, command, fail("INTERACTIVE_TERMINAL_REQUIRED",
-					"tct shell 需要交互式终端。一次性远程命令请使用 tct exec -- COMMAND。"), options.Text)
-			}
-			if !tuiWantsJSON(options) {
-				return renderFailure(stdout, command, fail("INTERACTIVE_TERMINAL_REQUIRED",
-					"tct tui 需要交互式终端。查看状态请运行 tct status，机器读取请加 --json。"), options.Text)
-			}
+			return failCommand(fail("INTERACTIVE_TERMINAL_REQUIRED",
+				"tct shell 需要交互式终端。一次性远程命令请使用 tct exec -- COMMAND。"))
+		}
+	case "tui":
+		if !tuiWantsJSON(options) && (!isTerminal || !term.IsTerminal(int(os.Stdin.Fd()))) {
+			return failCommand(tuiTerminalError())
 		}
 	}
 	filePaths, pathErr := resolvePaths(options.StateDir)
 	if pathErr != nil {
-		return renderFailure(stdout, command, pathErr.(*Error), options.Text)
+		return failCommand(pathErr.(*Error))
 	}
 	if needsStateDirectory(command, options) {
 		if err := ensureStateDir(filePaths.StateDir); err != nil {
-			return renderFailure(stdout, command, err.(*Error), options.Text)
+			return failCommand(err.(*Error))
 		}
 	}
 	if command == "logs" && options.Follow {
 		if err := followLogs(filePaths.ProxyLog, options.Lines, stdout); err != nil {
 			if logErr, ok := err.(*Error); ok {
-				return renderFailure(stdout, command, logErr, options.Text)
+				return failCommand(logErr)
 			}
 			return renderFailure(stdout, command, fail("LOG_READ_FAILED", "无法读取代理日志：%v", err), true)
 		}
@@ -113,7 +120,22 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	}
 
 	runner := commandContext{Command: command, Options: options, Paths: filePaths, Stdout: stdout, Stderr: stderr}
+	progressVisible := false
+	if options.Text && isTerminal && writerIsTerminal(stderr) && command != "tui" && command != "shell" && command != "exec" {
+		progress := newTextOutput(stderr, command, options.Color)
+		runner.Progress = func(message string) {
+			if os.Getenv("TERM") == "dumb" {
+				fmt.Fprintln(stderr, message)
+				return
+			}
+			progressVisible = true
+			progress.print("\r\x1b[2K" + progress.style("36", panelClip(message, progress.width-1)))
+		}
+	}
 	data, executeErr := runner.run()
+	if progressVisible {
+		fmt.Fprint(stderr, "\r\x1b[2K")
+	}
 	if executeErr != nil {
 		if result, ok := executeErr.(*remoteCommandError); ok {
 			if options.Text {
@@ -127,7 +149,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		if !ok {
 			converted = fail("INTERNAL_ERROR", "命令执行失败：%v", executeErr)
 		}
-		return renderFailure(stdout, command, converted, options.Text)
+		return failCommand(converted)
 	}
 	if command == "exec" && options.Text {
 		result := data.(*execResult)
@@ -150,7 +172,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 			return 0
 		}
 	}
-	if err := renderOutput(stdout, success(command, data), options.Text); err != nil {
+	if err := renderOutput(stdout, success(command, data), options); err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
@@ -158,7 +180,10 @@ func Run(args []string, stdout, stderr io.Writer) int {
 }
 
 func runHelp(args []string, stdout io.Writer) int {
-	helpArgs := helpPositionalArgs(args)
+	helpArgs, parseErr := helpPositionalArgs(args)
+	if parseErr != nil {
+		return renderFailure(stdout, "", parseErr, requestedTextOutput(args, stdout))
+	}
 	invalid := func(message string) int {
 		return renderFailure(stdout, "", fail("ARGUMENT_INVALID", "%s", message), requestedTextOutput(args, stdout))
 	}
@@ -170,7 +195,7 @@ func runHelp(args []string, stdout io.Writer) int {
 		return invalid("tct help 需要命令名，例如 tct help up。")
 	}
 	if !commandNames[helpArgs[0]] {
-		return invalid("未知命令：" + helpArgs[0] + "。")
+		return renderFailure(stdout, "", unknownCommand(helpArgs[0]), requestedTextOutput(args, stdout))
 	}
 	if len(helpArgs) > 2 {
 		return invalid("tct help 只接受命令名和可选的子命令名。")
@@ -191,6 +216,37 @@ func runHelp(args []string, stdout io.Writer) int {
 	return 0
 }
 
+func unknownCommand(name string) *Error {
+	hint := "运行 tct --help 查看全部命令。"
+	for _, candidate := range sortedCommandNames() {
+		if len(name) >= 3 && closeSpelling(strings.ToLower(name), candidate) {
+			hint = "你想用 tct " + candidate + " 吗？运行 tct help " + candidate + " 查看用法。"
+			break
+		}
+	}
+	return failHint("ARGUMENT_INVALID", "未知命令："+name+"。", hint)
+}
+
+func closeSpelling(input, name string) bool {
+	if len(input) > len(name) {
+		input, name = name, input
+	}
+	if len(name)-len(input) > 1 {
+		return false
+	}
+	for index := 0; index < len(input); index++ {
+		if input[index] == name[index] {
+			continue
+		}
+		if len(input) != len(name) {
+			return input[index:] == name[index+1:]
+		}
+		return input[index+1:] == name[index+1:] || index+1 < len(input) &&
+			input[index] == name[index+1] && input[index+1] == name[index] && input[index+2:] == name[index+2:]
+	}
+	return true
+}
+
 func flagParts(argument string) (string, string, bool) {
 	if !strings.HasPrefix(argument, "-") {
 		return "", "", false
@@ -202,7 +258,7 @@ func globalValueFlag(name string) bool {
 	return name == "config" || name == "state-dir" || name == "credentials" || name == "output"
 }
 
-func helpPositionalArgs(args []string) []string {
+func helpPositionalArgs(args []string) ([]string, *Error) {
 	positional := make([]string, 0, 2)
 	for index := 0; index < len(args); index++ {
 		argument := args[index]
@@ -213,13 +269,19 @@ func helpPositionalArgs(args []string) []string {
 		name, _, inline := flagParts(argument)
 		if globalValueFlag(name) {
 			if !inline {
+				if index+1 >= len(args) || strings.HasPrefix(args[index+1], "-") {
+					if name == "output" {
+						return nil, fail("ARGUMENT_INVALID", "--output 需要 auto、text 或 json。")
+					}
+					return nil, fail("ARGUMENT_INVALID", "--%s 需要路径参数。", name)
+				}
 				index++
 			}
 			continue
 		}
 		positional = append(positional, argument)
 	}
-	return positional
+	return positional, nil
 }
 
 // hoistGlobalFlags 把命令前的全局选项移到命令后，支持 tct --text status 这样的写法。
@@ -278,9 +340,14 @@ func writerIsTerminal(writer io.Writer) bool {
 	return ok && term.IsTerminal(int(file.Fd()))
 }
 
+func terminalColorEnabled(writer io.Writer, mode string) bool {
+	return writerIsTerminal(writer) && mode != "never" && os.Getenv("NO_COLOR") == "" &&
+		(mode == "always" || os.Getenv("TERM") != "dumb")
+}
+
 // shouldUseText 按显式选项、配置文件和终端类型决定输出格式。
 func shouldUseText(options commandOptions, terminal bool) bool {
-	if options.Text {
+	if options.Stream || options.Text {
 		return true
 	}
 	if options.JSON {
@@ -386,15 +453,15 @@ func needsStateDirectory(command string, options commandOptions) bool {
 	return true
 }
 
-func renderOutput(stdout io.Writer, result payload, text bool) error {
-	if text {
-		return renderText(stdout, result)
+func renderOutput(stdout io.Writer, result payload, options commandOptions) error {
+	if options.Text {
+		return renderTextPayloadWithMode(stdout, result, options.Color)
 	}
 	return renderJSON(stdout, result)
 }
 
 func renderCommandCatalog(stdout io.Writer, options commandOptions) int {
-	if err := renderOutput(stdout, success("commands", commandCatalog()), options.Text); err != nil && !options.Text {
+	if err := renderOutput(stdout, success("commands", commandCatalog()), options); err != nil {
 		return 1
 	}
 	return 0
@@ -411,7 +478,11 @@ func hasPendingRecords(stateDir string) bool {
 }
 
 func renderFailure(stdout io.Writer, command string, err *Error, text bool) int {
-	_ = renderOutput(stdout, failure(command, err), text)
+	return renderCommandFailure(stdout, command, err, commandOptions{Text: text})
+}
+
+func renderCommandFailure(stdout io.Writer, command string, err *Error, options commandOptions) int {
+	_ = renderOutput(stdout, failure(command, err), options)
 	if err.ExitCode == 0 {
 		return 1
 	}
@@ -423,6 +494,7 @@ func defaultOptions() commandOptions {
 		ListenHost:       defaultListenHost,
 		ListenPort:       defaultListenPort,
 		Name:             defaultInstance,
+		SSHSource:        defaultSSHSource,
 		SSHUser:          "ubuntu",
 		SSHPort:          22,
 		AcceptNewHostKey: true,
@@ -469,8 +541,6 @@ func (request commandRequest) parse(command string, args []string, stdout io.Wri
 		options.QuickstartTTL = defaultQuickstartTTL
 	case "skill":
 		options.SkillClient = "codex"
-	case "up":
-		options.SSHSource = "auto"
 	}
 	hasSubcommands := len(subcommandSpecs[command]) > 0
 	if request.help {
@@ -500,7 +570,7 @@ func (request commandRequest) parse(command string, args []string, stdout io.Wri
 		var err error
 		options, args, err = parseFlags(command, args, options, explicit)
 		if err != nil {
-			return options, false, fail("ARGUMENT_INVALID", "%v", err)
+			return options, false, failHint("ARGUMENT_INVALID", err.Error(), "运行 tct help "+command+" 查看参数和示例。")
 		}
 	}
 	switch {
@@ -512,7 +582,7 @@ func (request commandRequest) parse(command string, args []string, stdout io.Wri
 			return options, false, fail("ARGUMENT_INVALID", "tct exec 的远程命令需要写在 -- 后面，例如 tct exec -- uname -a。")
 		}
 		if len(args) > 0 {
-			remote = append(args[:len(args):len(args)], remote...)
+			return options, false, fail("ARGUMENT_INVALID", "tct exec 在 -- 前只接受选项，不收位置参数：%s", strings.Join(args, " "))
 		}
 		remoteCommand, quoteErr := quoteRemoteCommand(remote)
 		if quoteErr != nil {
@@ -584,6 +654,7 @@ func parseFlags(command string, args []string, options commandOptions, explicit 
 	case "init":
 		set.StringVar(&options.InitSecretID, "secret-id", "", "腾讯云 SecretId")
 		set.StringVar(&options.InitSecretKey, "secret-key", "", "腾讯云 SecretKey")
+		set.StringVar(&options.InitToken, "token", "", "腾讯云临时凭据 Token")
 		set.BoolVar(&options.InitForce, "force", false, "覆盖已有凭据")
 		set.BoolVar(&options.InitSkipVerify, "skip-verify", false, "跳过凭据验证")
 		set.BoolVar(&options.InitNonInteract, "non-interactive", false, "不读取交互输入")
@@ -602,7 +673,7 @@ func parseFlags(command string, args []string, options commandOptions, explicit 
 	case "shell", "exec":
 		set.StringVar(&options.SSHBindAddress, "ssh-bind-address", "", "连接 SSH 时使用的本机 IPv4")
 		set.BoolVar(&options.AcceptNewHostKey, "accept-new-host-key", true, "首次连接时记录 SSH 主机键")
-		set.DurationVar(&options.WaitTimeout, "wait-timeout", options.WaitTimeout, "等待实例就绪的时间")
+		set.DurationVar(&options.WaitTimeout, "wait-timeout", options.WaitTimeout, "等待实例、SSH 和代理就绪的总时长")
 		if command == "exec" {
 			set.BoolVar(&options.Stream, "stream", false, "实时转发输出")
 			set.DurationVar(&options.ExecTimeout, "timeout", 0, "远程命令超时")
@@ -630,9 +701,43 @@ func parseFlags(command string, args []string, options commandOptions, explicit 
 	}
 
 	if err := set.Parse(args); err != nil {
+		if name, ok := strings.CutPrefix(err.Error(), "flag provided but not defined: -"); ok {
+			message := fmt.Sprintf("tct %s 收到未知参数 --%s。", command, name)
+			suggestion := ""
+			if closeSpelling(name, "help") {
+				suggestion = "help"
+			}
+			set.VisitAll(func(candidate *flag.Flag) {
+				if suggestion == "" && len(name) >= 3 && closeSpelling(name, candidate.Name) {
+					suggestion = candidate.Name
+				}
+			})
+			if suggestion != "" {
+				message += " 你想用 --" + suggestion + " 吗？"
+			}
+			return options, nil, fmt.Errorf("%s", message)
+		}
+		if name, ok := strings.CutPrefix(err.Error(), "flag needs an argument: -"); ok {
+			return options, nil, fmt.Errorf("请在 --%s 后填写参数值。", name)
+		}
+		if _, suffix, ok := strings.Cut(err.Error(), " for flag -"); ok {
+			name, _, _ := strings.Cut(suffix, ":")
+			if option := set.Lookup(name); option != nil {
+				example := option.DefValue
+				switch name {
+				case "max-hourly":
+					example = "0.08"
+				case "timeout", "wait-timeout":
+					example = "30s"
+				}
+				return options, nil, fmt.Errorf("请检查 --%s 的取值，例如 --%s=%s。", name, name, example)
+			}
+		}
 		return options, nil, err
 	}
 	set.Visit(func(item *flag.Flag) { explicit[item.Name] = true })
+	options.ListenHostSet = explicit["listen-host"]
+	options.ListenPortSet = explicit["listen-port"]
 	return options, set.Args(), nil
 }
 
@@ -670,7 +775,9 @@ func splitSubcommand(args []string) (string, []string) {
 		}
 		if strings.HasPrefix(argument, "-") && argument != "-" {
 			target := &flags
-			if afterSeparator {
+			negativeValue := subcommand == "set" && len(positional) == 1 &&
+				(argument[1] == '.' || argument[1] >= '0' && argument[1] <= '9')
+			if afterSeparator || negativeValue {
 				target = &positional
 			}
 			*target = append(*target, argument)
@@ -688,6 +795,7 @@ func splitSubcommand(args []string) (string, []string) {
 }
 
 func applyConfigDefaults(options *commandOptions, cfg config.Config, explicit map[string]bool) {
+	options.Color = cfg.Color
 	if !explicit["region"] && cfg.Region != "" {
 		options.Region = cfg.Region
 	}
@@ -733,7 +841,7 @@ func definePlanFlags(set *flag.FlagSet, options *commandOptions, creation bool) 
 	set.StringVar(&options.ImageID, "image-id", "", "使用指定镜像，需要 --region")
 	set.Float64Var(&options.MaxHourly, "max-hourly", 0, "限制每小时折扣价")
 	if creation {
-		set.StringVar(&options.SSHSource, "ssh-source", "auto", "安全组 SSH 来源，auto 或 IPv4/CIDR")
+		set.StringVar(&options.SSHSource, "ssh-source", defaultSSHSource, "安全组 SSH 来源，0.0.0.0/0 全开放，支持 auto 或 IPv4/CIDR")
 		set.StringVar(&options.SecurityGroupID, "security-group-id", "", "复用安全组，需要 --region")
 		set.StringVar(&options.Name, "name", defaultInstance, "实例名称")
 		set.StringVar(&options.ListenHost, "listen-host", defaultListenHost, "本机 SOCKS5 监听地址")
@@ -744,7 +852,7 @@ func definePlanFlags(set *flag.FlagSet, options *commandOptions, creation bool) 
 		set.BoolVar(&options.AcceptNewHostKey, "accept-new-host-key", true, "首次连接时记录 SSH 主机键")
 		set.StringVar(&options.TTL, "ttl", "", "实例存活时间，例如 2h")
 		set.IntVar(&options.Bandwidth, "bandwidth", 10, "公网出带宽 Mbps")
-		set.DurationVar(&options.WaitTimeout, "wait-timeout", 12*time.Minute, "等待实例就绪的时间")
+		set.DurationVar(&options.WaitTimeout, "wait-timeout", 12*time.Minute, "等待实例、SSH 和代理就绪的总时长")
 		set.BoolVar(&options.DryRun, "dry-run", false, "只选择候选机型，不创建资源")
 		set.BoolVar(&options.NoProxy, "no-proxy", false, "创建实例但不启动本地代理")
 	}

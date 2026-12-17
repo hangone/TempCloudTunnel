@@ -90,14 +90,102 @@ func testServer() *Server {
 	}
 }
 
-// run 把输入一次性喂给 Serve，返回解析后的响应列表。
+func expectedResponseCount(t *testing.T, server *Server, input string) int {
+	t.Helper()
+	dry := &session{Server: server, initialized: !server.RequireInitialization}
+	canceled := make(map[string]bool)
+	reader := newMessageReader(strings.NewReader(input))
+	count := 0
+	for {
+		data, err := reader.next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("测试输入解析失败: %v", err)
+		}
+		request, problem := dry.parseRequest(data)
+		if problem != nil {
+			count++
+			continue
+		}
+		if request.ID == nil {
+			continue
+		}
+		count++
+		if request.Method == "initialize" {
+			dry.initialized = true
+		}
+		if handlers[request.Method] != nil {
+			key := request.key
+			if key == "" {
+				key = canonicalIDKey(request.ID)
+			}
+			dry.active.Store(key, context.CancelFunc(func() { canceled[key] = true }))
+		}
+	}
+	return count - len(canceled)
+}
+
+// run 保持输入打开直到收到全部响应，再关闭输入并返回解析后的响应列表。
 func run(t *testing.T, server *Server, input string) []rpcResponse {
 	t.Helper()
-	var out bytes.Buffer
-	if err := Serve(context.Background(), strings.NewReader(input), &out, server); err != nil {
-		t.Fatalf("Serve 返回错误: %v", err)
+	if !strings.HasSuffix(input, "\n") {
+		input += "\n"
 	}
-	return parseResponses(t, out.Bytes())
+	expected := expectedResponseCount(t, server, input)
+	inReader, inWriter := io.Pipe()
+	outReader, outWriter := io.Pipe()
+	done := make(chan error, 1)
+	go func() {
+		err := Serve(context.Background(), inReader, outWriter, server)
+		_ = outWriter.Close()
+		done <- err
+	}()
+	lines := make(chan []byte, 256)
+	go func() {
+		defer close(lines)
+		reader := bufio.NewReader(outReader)
+		for {
+			line, err := reader.ReadBytes('\n')
+			if trimmed := bytes.TrimSpace(line); len(trimmed) > 0 {
+				lines <- append([]byte(nil), trimmed...)
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	if _, err := io.WriteString(inWriter, input); err != nil {
+		_ = inWriter.Close()
+		t.Fatalf("写入请求失败: %v", err)
+	}
+	collected := make([][]byte, 0, expected)
+	for len(collected) < expected {
+		select {
+		case line, ok := <-lines:
+			if !ok {
+				t.Fatalf("期望 %d 条响应，仅收到 %d 条", expected, len(collected))
+			}
+			collected = append(collected, line)
+		case <-time.After(2 * time.Second):
+			t.Fatalf("等待第 %d 条响应超时，已收到 %d 条", len(collected)+1, len(collected))
+		}
+	}
+	_ = inWriter.Close()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Serve 返回错误: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("输入关闭后 Serve 未退出")
+	}
+	for line := range lines {
+		collected = append(collected, line)
+	}
+	_ = outReader.Close()
+	return parseResponses(t, bytes.Join(collected, []byte{'\n'}))
 }
 
 func parseResponses(t *testing.T, data []byte) []rpcResponse {
@@ -118,17 +206,24 @@ func parseResponses(t *testing.T, data []byte) []rpcResponse {
 		responses = append(responses, resp)
 	}
 	sort.SliceStable(responses, func(left, right int) bool {
-		leftID := responses[left].ID
-		rightID := responses[right].ID
-		if len(leftID) == 0 || bytes.Equal(leftID, []byte("null")) {
-			return true
-		}
-		if len(rightID) == 0 || bytes.Equal(rightID, []byte("null")) {
-			return false
-		}
-		return compareRawIDs(leftID, rightID) < 0
+		return compareResponseIDs(responses[left].ID, responses[right].ID) < 0
 	})
 	return responses
+}
+
+func compareResponseIDs(left, right json.RawMessage) int {
+	leftNull := len(left) == 0 || bytes.Equal(left, []byte("null"))
+	rightNull := len(right) == 0 || bytes.Equal(right, []byte("null"))
+	if leftNull && rightNull {
+		return 0
+	}
+	if leftNull {
+		return -1
+	}
+	if rightNull {
+		return 1
+	}
+	return compareRawIDs(left, right)
 }
 
 func compareRawIDs(left, right json.RawMessage) int {
@@ -302,14 +397,27 @@ func TestResources(t *testing.T) {
 	}
 
 	read := decodeResult[struct {
-		Contents []struct {
-			URI      string `json:"uri"`
-			MIMEType string `json:"mimeType"`
-			Text     string `json:"text"`
-		} `json:"contents"`
+		Contents []Content `json:"contents"`
 	}](t, responses[1])
 	if len(read.Contents) != 1 || read.Contents[0].Text != `{"ok":true}` || read.Contents[0].URI != "tct://status" {
 		t.Fatalf("资源读取不符: %+v", read.Contents)
+	}
+	if read.Contents[0].MIMEType != "application/json" {
+		t.Fatalf("资源 MIME 不符: %+v", read.Contents[0])
+	}
+	var raw struct {
+		Contents []map[string]json.RawMessage `json:"contents"`
+	}
+	if err := json.Unmarshal(responses[1].Result, &raw); err != nil {
+		t.Fatalf("解析资源原始结果失败: %v", err)
+	}
+	for _, field := range []string{"uri", "mimeType", "text"} {
+		if _, ok := raw.Contents[0][field]; !ok {
+			t.Fatalf("资源内容缺少字段 %s: %s", field, responses[1].Result)
+		}
+	}
+	if _, ok := raw.Contents[0]["type"]; ok {
+		t.Fatalf("资源内容不应包含 type 字段: %s", responses[1].Result)
 	}
 	if responses[2].Error == nil || responses[2].Error.Code != codeResourceNotFound {
 		t.Fatalf("未知资源应返回 -32002: %+v", responses[2])
@@ -323,6 +431,32 @@ func TestInitializeUnknownProtocolVersionFallsBack(t *testing.T) {
 	}](t, responses[0])
 	if got.ProtocolVersion != defaultProtocolVersion {
 		t.Fatalf("未知协议版本应回退为 %q，得到 %q", defaultProtocolVersion, got.ProtocolVersion)
+	}
+}
+
+func TestInitializeProtocolVersionNegotiation(t *testing.T) {
+	cases := []struct {
+		requested string
+		want      string
+	}{
+		{"2024-11-05", "2024-11-05"},
+		{"2025-03-26", "2025-03-26"},
+		{"2025-06-18", "2025-06-18"},
+		{"2099-01-01", defaultProtocolVersion},
+	}
+	for _, test := range cases {
+		t.Run(test.requested, func(t *testing.T) {
+			responses := run(t, testServer(), lineRequest(1, "initialize", `{"protocolVersion":"`+test.requested+`"}`))
+			if len(responses) != 1 {
+				t.Fatalf("期望 1 条响应，得到 %d 条", len(responses))
+			}
+			got := decodeResult[struct {
+				ProtocolVersion string `json:"protocolVersion"`
+			}](t, responses[0])
+			if got.ProtocolVersion != test.want {
+				t.Fatalf("请求 %q 返回协议版本 %q，期望 %q", test.requested, got.ProtocolVersion, test.want)
+			}
+		})
 	}
 }
 
@@ -589,28 +723,20 @@ func TestSlowToolCanBeCancelledWhileOtherRequestsContinue(t *testing.T) {
 	}
 
 	reader := bufio.NewReader(outReader)
-	responses := make(map[string]rpcResponse)
-	for len(responses) < 2 {
-		line, err := readLineWithTimeout(reader, 2*time.Second)
-		if err != nil {
-			t.Fatalf("读取响应失败: %v", err)
-		}
-		var response rpcResponse
-		if err := json.Unmarshal([]byte(strings.TrimSpace(line)), &response); err != nil {
-			t.Fatalf("响应不是合法 JSON: %v\n%s", err, line)
-		}
-		responses[string(response.ID)] = response
+	line, err := readLineWithTimeout(reader, 2*time.Second)
+	if err != nil {
+		t.Fatalf("读取响应失败: %v", err)
 	}
-	fast, ok := responses["2"]
-	if !ok {
-		t.Fatalf("缺少快请求响应: %+v", responses)
+	var response rpcResponse
+	if err := json.Unmarshal([]byte(strings.TrimSpace(line)), &response); err != nil {
+		t.Fatalf("响应不是合法 JSON: %v\n%s", err, line)
 	}
-	result := decodeResult[ToolResult](t, fast)
+	if string(response.ID) != "2" {
+		t.Fatalf("取消请求后只应收到快请求响应，得到 %+v", response)
+	}
+	result := decodeResult[ToolResult](t, response)
 	if len(result.Content) != 1 || result.Content[0].Text != "fast" {
 		t.Fatalf("快请求结果不符: %+v", result)
-	}
-	if _, ok := responses["1"]; !ok {
-		t.Fatalf("取消的请求应有响应: %+v", responses)
 	}
 
 	_ = pw.Close()
@@ -622,6 +748,10 @@ func TestSlowToolCanBeCancelledWhileOtherRequestsContinue(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("输入关闭后 Serve 未等待请求收尾")
 	}
+	if extra, err := readLineWithTimeout(reader, 100*time.Millisecond); err == nil {
+		t.Fatalf("取消的请求不应写响应，收到: %s", extra)
+	}
+	_ = outReader.Close()
 }
 
 func readLineWithTimeout(reader *bufio.Reader, timeout time.Duration) (string, error) {

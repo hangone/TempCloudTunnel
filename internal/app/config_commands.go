@@ -1,6 +1,9 @@
 package app
 
 import (
+	"errors"
+	"io/fs"
+	"os"
 	"strings"
 	"time"
 
@@ -16,7 +19,7 @@ func configError(err error) error {
 			Code:     typed.Code,
 			Message:  typed.Error(),
 			Hint:     hintForCode(typed.Code),
-			ExitCode: 1,
+			ExitCode: exitCodeForCode(typed.Code),
 		}
 	}
 	return fail("CONFIG_ERROR", "配置操作失败：%v", err)
@@ -38,8 +41,20 @@ func (command *commandContext) config(args []string) (any, error) {
 	}
 	switch action {
 	case "init":
+		if len(args) != 1 {
+			return nil, fail("ARGUMENT_INVALID", "tct config init 不接受额外参数。")
+		}
+		path, err := config.Path(explicit)
+		if err != nil {
+			return nil, configError(err)
+		}
+		_, statErr := os.Stat(path)
+		created := errors.Is(statErr, fs.ErrNotExist)
+		if statErr != nil && !created {
+			return nil, fail("CONFIG_FILE_STAT_FAILED", "无法读取配置文件 %s 的状态：%v", path, statErr)
+		}
 		cfg := config.Default()
-		return save(cfg, map[string]any{"config": cfg, "created": true})
+		return save(cfg, map[string]any{"config": cfg, "created": created})
 	case "path", "show":
 		if len(args) != 1 {
 			return nil, fail("ARGUMENT_INVALID", "tct config %s 不接受额外参数。", action)
@@ -100,9 +115,13 @@ func (command *commandContext) stop() (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	current, inspectErr := inspectProxy(command.Paths.ProxyStatus)
+	if inspectErr != nil {
+		return nil, inspectErr
+	}
 	return map[string]any{
 		"stopped": stopped,
-		"proxy":   proxyViewOf(proxyState{State: "stopped"}),
+		"proxy":   proxyViewOf(current),
 	}, nil
 }
 
@@ -117,6 +136,21 @@ func (command *commandContext) restart() (any, error) {
 	if state.IP == "" {
 		return nil, fail("INSTANCE_NO_PUBLIC_IP", "状态文件缺少实例公网 IP，请运行 tct status 检查。")
 	}
+	if stateExpired(state) {
+		return nil, failDetails("STATE_EXPIRED", "实例已超过到期时间，请运行 tct down 清理后再创建。", map[string]any{
+			"instance_id": state.InstanceID,
+			"expires_at":  state.ExpiresAt,
+		})
+	}
+	if !command.Options.ListenHostSet && state.ListenHost != "" {
+		command.Options.ListenHost = state.ListenHost
+	}
+	if !command.Options.ListenPortSet && state.ListenPort > 0 {
+		command.Options.ListenPort = state.ListenPort
+	}
+	if err := normalizeListenOptions("restart", &command.Options); err != nil {
+		return nil, err
+	}
 	status, err := command.startProxy(state)
 	if err != nil {
 		return nil, err
@@ -124,7 +158,8 @@ func (command *commandContext) restart() (any, error) {
 	state.ListenHost = command.Options.ListenHost
 	state.ListenPort = status.ListenPort
 	if err := saveMachineState(command.Paths.StateFile, state); err != nil {
-		return nil, err
+		_, stopErr := stopProxy(command.Paths.ProxyStatus)
+		return nil, combineErrors(err, stopErr)
 	}
 	result := map[string]any{
 		"instance":  instanceViewOf(state),
@@ -163,9 +198,9 @@ func (command *commandContext) env() (any, error) {
 	switch strings.ToLower(command.Options.EnvShell) {
 	case "", "sh", "bash", "zsh":
 	case "fish":
-		prefix, separator, suffix = "set -gx ", " ", ""
+		prefix, separator, suffix = "set -gx ", " ", "set -e SOCKS5_PROXY\n"
 	case "powershell", "pwsh":
-		prefix, separator, quote, suffix = "$env:", " = ", powershellQuote, ""
+		prefix, separator, quote, suffix = "$env:", " = ", powershellQuote, "Remove-Item Env:SOCKS5_PROXY -ErrorAction SilentlyContinue\n"
 	default:
 		return nil, &Error{
 			Code:     "ENV_SHELL_UNSUPPORTED",

@@ -30,6 +30,9 @@ func runSkillCommand(options commandOptions, stdout io.Writer) int {
 	default:
 		return reject(fail("ARGUMENT_INVALID", "tct skill 只接受一个子命令：show、path 或 install。"))
 	}
+	if options.SkillProject && strings.TrimSpace(options.SkillDest) != "" {
+		return reject(fail("ARGUMENT_INVALID", "--project 和 --dest 只能使用一个。"))
+	}
 
 	switch action {
 	case "show":
@@ -45,9 +48,6 @@ func runSkillCommand(options commandOptions, stdout io.Writer) int {
 		}
 		return 0
 	case "path", "install":
-		if options.SkillProject && strings.TrimSpace(options.SkillDest) != "" {
-			return reject(fail("ARGUMENT_INVALID", "--project 和 --dest 只能使用一个。"))
-		}
 	default:
 		return reject(fail("SKILL_ACTION_UNKNOWN", "未知 Skill 操作：%s。可用 show、path、install。", action))
 	}
@@ -58,7 +58,7 @@ func runSkillCommand(options commandOptions, stdout io.Writer) int {
 	}
 	data := map[string]any{
 		"action":  action,
-		"client":  skillClientName(options.SkillClient),
+		"client":  skillTargetClient(options),
 		"project": options.SkillProject,
 		"path":    path,
 	}
@@ -144,9 +144,9 @@ func skillClientName(client string) string {
 	switch strings.ToLower(client) {
 	case "codex":
 		return "codex"
-	case "claude", "claude-code", "claude_code":
+	case "claude":
 		return "claude"
-	case "agents", "project":
+	case "agents":
 		return "agents"
 	default:
 		return client
@@ -186,14 +186,18 @@ func installSkill(path string, force bool) (bool, *Error) {
 		temp.Close()
 		return false, fail("SKILL_WRITE_FAILED", "无法写入 Skill 文件：%v", err)
 	}
+	if err := temp.Sync(); err != nil {
+		temp.Close()
+		return false, fail("SKILL_WRITE_FAILED", "无法同步 Skill 文件：%v", err)
+	}
 	if err := temp.Close(); err != nil {
 		return false, fail("SKILL_WRITE_FAILED", "无法关闭 Skill 临时文件：%v", err)
 	}
-	if err := syncDirectory(directory); err != nil {
-		return false, fail("SKILL_WRITE_FAILED", "无法同步 Skill 目录 %s：%v", directory, err)
-	}
 	if err := os.Rename(tempPath, path); err != nil {
 		return false, fail("SKILL_WRITE_FAILED", "无法保存 Skill 文件 %s：%v", path, err)
+	}
+	if err := syncDirectory(directory); err != nil {
+		return false, fail("SKILL_WRITE_FAILED", "无法同步 Skill 目录 %s：%v", directory, err)
 	}
 	return created, nil
 }

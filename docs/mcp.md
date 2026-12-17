@@ -29,7 +29,7 @@ MCP 适合让模型直接调用工具。希望模型按固定流程操作、又�
 | 使用方 | 入口 | 输出 |
 | --- | --- | --- |
 | 人类 | `tct tui`、`tct status`、`tct list`、`tct plan`、`tct doctor` | 中文表格和状态面板 |
-| AI 通过 MCP | `tct mcp` 暴露的 11 个工具 | JSON-RPC，`structuredContent` 是结构化数据 |
+| AI 通过 MCP | `tct mcp` 暴露的 15 个工具 | JSON-RPC，`structuredContent` 是结构化数据 |
 | AI 通过 Skill 或 shell | `tct COMMAND --json` | 单个 JSON 文档 |
 | 脚本和 CI | `tct COMMAND --json`，或 `--output json` | JSON |
 
@@ -47,7 +47,7 @@ tct plan
 tct doctor
 ```
 
-`tct tui` 显示环境、凭据、实例、代理、SOCKS URL、到期时间和快捷键动作。不带 `--json` 和 `--output json` 时，它需要 stdin 是终端，通过管道运行返回 `INTERACTIVE_TERMINAL_REQUIRED`，提示改用 `tct status` 或 `tct tui --json`。
+`tct tui` 显示环境、凭据、实例、代理、SOCKS URL、到期时间和快捷键动作。交互模式要求 stdin 和 stdout 都连接终端，通过管道运行返回 `INTERACTIVE_TERMINAL_REQUIRED`。脚本可用 `tct tui --json` 或 `tct tui --output json` 读取快照。
 
 ## 3. 打印客户端配置
 
@@ -59,7 +59,7 @@ tct mcp --print-config vscode
 tct mcp --print-config claude-code
 ```
 
-`codex`、`claude`、`cursor`、`vscode` 输出可粘贴的配置片段。`claude-code` 输出一条 `claude mcp add` 安装命令。命令会把当前可执行文件的绝对路径写进配置，并保留你传入的 `--config`、`--state-dir`、`--credentials`。
+`codex`、`claude`、`cursor`、`vscode` 输出可粘贴的配置片段。`claude-desktop` 和 `claude_desktop` 输出 `claude` 配置，`vs-code` 输出 `vscode` 配置，`claude-code` 输出一条 `claude mcp add` 安装命令。命令会把当前可执行文件的绝对路径写进配置，并保留你传入的 `--config`、`--state-dir`、`--credentials`。
 
 ```bash
 tct mcp --state-dir /Users/you/.local/state/tct --print-config codex
@@ -114,7 +114,7 @@ env = { TCT_STATE_DIR = "/Users/you/.local/state/tct" }
 
 参数优先于环境变量。`--state-dir` 和 `TCT_STATE_DIR` 都为空时使用 `~/.local/state/tct`，设置了 `XDG_STATE_HOME` 时使用 `$XDG_STATE_HOME/tct`。
 
-凭据读取顺序与 CLI 相同：环境变量 `TENCENTCLOUD_SECRET_ID` 和 `TENCENTCLOUD_SECRET_KEY`、`--credentials PATH`、`TCT_CRED`、`~/.config/tct/credentials.json`、项目级 `.tct/credentials.json`。完整顺序和项目级开关见 `README.md` 的凭据一节。
+凭据读取顺序与 CLI 相同：环境变量 `TENCENTCLOUD_SECRET_ID`、`TENCENTCLOUD_SECRET_KEY` 和可选的 `TENCENTCLOUD_SESSION_TOKEN`（也接受 `TENCENTCLOUD_TOKEN`）、`--credentials PATH`、`TCT_CRED`、`$XDG_CONFIG_HOME/tct/credentials.json`（未设置 `XDG_CONFIG_HOME` 时为 `~/.config/tct/credentials.json`）、项目级 `.tct/credentials.json`。环境变量要求 SecretId 与 SecretKey 同时非空；传入 `--credentials` 或设置 `TCT_CRED` 后，搜索范围限定在指定文件，文件缺失直接返回 `CREDENTIALS_MISSING`。项目级凭据默认关闭，设置 `TCT_ALLOW_PROJECT_CREDENTIALS=1`（也接受 `true`、`yes`、`on`）后纳入搜索；未开启时，凭据缺失错误在 `details.project_file` 返回项目文件路径。完整顺序和项目级开关见 `README.md` 的凭据一节。
 
 凭据写在环境变量里：
 
@@ -122,8 +122,10 @@ env = { TCT_STATE_DIR = "/Users/you/.local/state/tct" }
 [mcp_servers.tct]
 command = "/usr/local/bin/tct"
 args = ["mcp"]
-env = { TENCENTCLOUD_SECRET_ID = "AKID...", TENCENTCLOUD_SECRET_KEY = "..." }
+env = { TENCENTCLOUD_SECRET_ID = "AKID...", TENCENTCLOUD_SECRET_KEY = "...", TENCENTCLOUD_SESSION_TOKEN = "..." }
 ```
+
+`TENCENTCLOUD_SESSION_TOKEN` 只在使用临时凭据时设置。
 
 保存后重启 Codex，在 MCP 面板确认 `tct` 已连接。
 
@@ -229,15 +231,19 @@ claude mcp add tct -- /usr/local/bin/tct mcp --state-dir /Users/you/.local/state
 | --- | --- | --- |
 | `quickstart` | `ttl`、`max_hourly`、`apply` | 默认 `apply=false`，返回检查、选型、创建和验证步骤，不访问腾讯云；`apply=true` 时执行完整流程并创建计费实例，`ttl` 默认 `2h` |
 | `plan` | `region`、`zone`、`instance_type`、`image_id`、`max_hourly` | 查询可售机型，不创建资源。没有候选时返回 `isError` 和 `NO_SELLABLE_CANDIDATE` |
-| `up` | `region`、`zone`、`instance_type`、`image_id`、`max_hourly`、`ttl`、`bandwidth`、`name`、`listen_host`、`listen_port`、`no_proxy`、`wait_timeout` | 创建或复用实例并启动代理 |
+| `up` | `region`、`zone`、`instance_type`、`image_id`、`max_hourly`、`ttl`、`bandwidth`、`name`、`listen_host`、`listen_port`、`no_proxy`、`wait_timeout`、`ssh_source`、`security_group_id`、`ssh_user`、`ssh_port`、`ssh_bind_address`、`accept_new_host_key`、`dry_run` | 创建或复用实例并启动代理 |
 | `status` | 无 | 返回实例、代理和云端状态 |
 | `exec` | `command`（必填）、`timeout` | 执行一次性远端命令，返回 stdout、stderr 和 exit_code |
 | `check` | `url`、`timeout` | 通过本机代理请求出口 IP 服务 |
-| `down` | `confirmed`（必填，必须为 `true`） | 停止代理、终止实例、删除安全组 |
 | `logs` | `lines` | 读取代理日志最后若干行，默认 200 |
-| `doctor` | 无 | 体检凭据、目录、端口 |
+| `doctor` | 无 | 体检凭据、配置目录与文件、状态目录、端口 |
 | `regions` | 无 | 列出可访问地域 |
 | `list` | `region` | 合并本地状态和云端实例 |
+| `stop` | 无 | 停止本地代理，保留云实例和状态文件 |
+| `restart` | `listen_host`、`listen_port`、`ssh_bind_address` | 用状态文件重启本地代理，可调整监听地址、端口和 SSH 出站绑定 |
+| `terminate` | `region`（必填）、`instance_id`（必填）、`confirmed`（必填，必须为 `true`） | 终止带 `ManagedBy=tct` 标签的实例 |
+| `reap` | `dry_run` | 清理超过 TTL 的实例，`dry_run=true` 时只报告 |
+| `down` | `confirmed`（必填，必须为 `true`） | 停止代理、终止实例、删除安全组 |
 
 参数名使用下划线形式。CLI 的 `--max-hourly` 对应 MCP 的 `max_hourly`，`--listen-port` 对应 `listen_port`，以此类推。
 
@@ -245,9 +251,10 @@ claude mcp add tct -- /usr/local/bin/tct mcp --state-dir /Users/you/.local/state
 
 - `max_hourly` 用数字，单位元每小时。
 - `bandwidth` 用整数，取 1 到 200，省略时用配置值，默认 10。
-- `listen_port` 用整数，取 1 到 65535，默认 1080。
+- `listen_port` 和 `ssh_port` 用整数，取 1 到 65535，默认分别为 1080 和 22。
+- `lines` 用整数，取 1 到 10000，默认 200。
 - `ttl`、`timeout`、`wait_timeout` 用 Go duration 字符串，例如 `2h`、`30m`、`30s`。
-- `no_proxy`、`confirmed` 用布尔值。
+- `no_proxy`、`confirmed`、`accept_new_host_key`、`dry_run`、`apply` 用布尔值。
 
 `up` 不传 `ttl` 时使用配置文件里的 `ttl`。默认配置没有 `ttl`，实例不会自动过期。需要自动回收时显式传 `ttl`。
 
@@ -256,15 +263,23 @@ claude mcp add tct -- /usr/local/bin/tct mcp --state-dir /Users/you/.local/state
 - `quickstart` 的 `apply` 默认为 `false`，不传时只返回步骤。
 - `quickstart` 的 `ttl` 默认 `2h`，用于 `apply=true` 的执行流程。
 - `exec` 的 `command` 必填，传空字符串返回 `ARGUMENT_INVALID`。
-- `exec` 的 `timeout` 省略时不限制执行时长，传入时按 Go duration 解析。
-- `down` 不传 `confirmed: true` 返回 `CONFIRMATION_REQUIRED`。
+- `exec` 的 `timeout` 省略时按不限制执行时长处理，传入时按 Go duration 解析；`timeout=0` 允许，格式错误或负数返回 `DURATION_INVALID`。
+- `up` 的 `wait_timeout` 按 Go duration 解析并要求大于零，格式错误或非正值返回 `DURATION_INVALID`。
+- `max_hourly` 传负数返回 `MAX_HOURLY_INVALID`，`0` 表示不限制。
+- `down` 和 `terminate` 不传 `confirmed: true` 返回 `CONFIRMATION_REQUIRED`。
+- `terminate` 缺 `region` 或 `instance_id` 返回 `ARGUMENT_INVALID`；目标实例没有 `ManagedBy=tct` 标签返回 `INSTANCE_NOT_MANAGED`；实例开启销毁保护返回 `INSTANCE_PROTECTED`。
 - `up` 的 `listen_host` 只接受回环地址，其他值返回 `LISTEN_HOST_INVALID`。
 - `up` 的 `bandwidth` 超出 1 到 200 返回 `BANDWIDTH_INVALID`。
+- `up` 的 `ssh_port` 超出 1 到 65535 返回 `SSH_PORT_INVALID`；非 22 端口需要同时提供 `image_id` 和 `region`。
+- `restart` 的 `listen_host` 只接受回环地址，`listen_port` 超出 1 到 65535 返回 `LISTEN_PORT_INVALID`。
+- `logs` 的 `lines` 超出 1 到 10000 返回 `LOG_LINES_INVALID`。
 - 工具参数严格解析，出现未定义的字段返回 `ARGUMENT_INVALID`。
+
+`status`、`list` 和 `doctor` 在凭据加载失败时仍返回成功结果并带 `credentials_error`。本地有实例记录时，`status` 保留本地快照，返回 `credentials_error` 和 `cloud.state=UNKNOWN`；本地没有实例记录时返回空快照，不带 `credentials_error`，`cloud.state` 和 `cloud.present` 为 `null`，`cloud.reclaimed` 为 `false`。查到实例时 `cloud.present` 为 `!cloud.reclaimed`，实例状态为 `TERMINATED` 或 `LAUNCH_FAILED` 时 `cloud.present` 为 `false`、`cloud.reclaimed` 为 `true`。
 
 工具成功时同时返回 `structuredContent` 和 `content`。`structuredContent` 是 `data` 对象本身，`content` 是同一份 `data` 的 JSON 文本，不带 `ok` 和 `command` 包装。客户端优先读取 `structuredContent`，不支持结构化字段时再解析 `content`。
 
-工具失败时 `isError` 为 `true`，文本内容是 `{"ok": false, "error": {"code": "...", "message": "...", "details": {...}, "hint": "..."}}`。`details` 存在时保留完整结构，调用方可以统一读取 `error.details`。
+工具失败时 `isError` 为 `true`，`structuredContent` 和 `content` 同时返回 `{"ok": false, "error": {"code": "...", "message": "...", "details": {...}, "hint": "..."}}`。`details` 存在时保留完整结构，调用方可以统一读取 `error.details`。
 
 `exec` 远端命令返回非零退出码时，`isError` 为 `true`，文本内容同时带 `error.details` 和顶层 `data`，两者都是完整的执行结果：
 
@@ -280,7 +295,9 @@ claude mcp add tct -- /usr/local/bin/tct mcp --state-dir /Users/you/.local/state
 }
 ```
 
-需要改监听端口时，MCP 的 `up` 工具接受 `listen_port`。已经创建的实例可以先用 CLI 的 `tct restart --listen-port 1081` 换端口，再回到客户端调用 `status`。
+上述失败对象同时写入 `structuredContent` 和 `content`，`exec` 远端失败时两者都保留顶层 `data`。
+
+需要改监听端口时，MCP 的 `up` 和 `restart` 工具都接受 `listen_port`，`restart` 还接受 `listen_host` 和 `ssh_bind_address`。已经创建的实例可以直接调用 `restart` 换端口，再调用 `status`。
 
 ## 10. 资源
 
@@ -301,7 +318,7 @@ MCP 和 Skill 解决不同问题，可以单独使用，也可以同时启用。
 
 | 方式 | 提供什么 | 适合场景 |
 | --- | --- | --- |
-| MCP | 十一个可直接调用的工具，调用即执行 | 客户端支持 MCP，需要模型创建和销毁资源 |
+| MCP | 十五个可直接调用的工具，调用即执行 | 客户端支持 MCP，需要模型创建和销毁资源 |
 | Skill | 一份操作手册，模型用 shell 工具执行 `tct COMMAND --json` | 客户端支持 Skill，希望模型按固定流程操作 |
 | 两者同时启用 | Skill 提供流程和约束，MCP 提供执行通道 | 长期运行、需要自动创建资源的 Agent |
 
@@ -330,36 +347,36 @@ MCP 客户端读取 `tct://skill` 资源也能拿到同一份手册。手册内�
 | 名称 | 用途 |
 | --- | --- |
 | `open-cheap-proxy` | 按预算创建代理，验证出口 IP，报告 SOCKS 地址和费用 |
-| `diagnose-proxy` | 按 status、logs、doctor 的顺序定位代理故障 |
+| `diagnose-proxy` | 按 status、logs、doctor 排查故障，用 up、stop、restart、down 恢复或销毁资源 |
 
 在客户端里选择提示词后会带入对应的操作步骤和约束。
 
-`diagnose-proxy` 只引用实际存在的工具：`status`、`logs`、`doctor`、`up`、`down`。停止本地代理和重建实例由用户运行 CLI 的 `tct stop` 和 `tct up`，提示词让模型给出命令，不直接调用不存在的工具。
+`diagnose-proxy` 直接引用实际存在的工具：`status`、`logs`、`doctor`、`up`、`down`、`stop`、`restart`。只停本地代理时调用 `stop`；恢复代理时调用 `restart` 或 `up`；重建实例时调用 `down` 后再调用 `up`。
 
 ## 13. 调试
 
-手动跑一次握手，确认服务能启动。服务支持协议版本 `2024-11-05`、`2025-03-26`、`2025-06-18`，并回显客户端传入的版本。不带版本时默认 `2025-06-18`。
+手动跑一次握手，确认服务能启动。服务支持协议版本 `2024-11-05`、`2025-03-26`、`2025-06-18`、`2025-11-25`，客户端传入受支持版本时回显该版本；未提供版本或传入其他版本时返回 `2025-11-25`。
 
 ```bash
-printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"manual","version":"1"}}}' '{"jsonrpc":"2.0","method":"notifications/initialized"}' '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' | tct mcp
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"manual","version":"1"}}}' '{"jsonrpc":"2.0","method":"notifications/initialized"}' '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' | tct mcp
 ```
 
-stdout 只有两行响应：`initialize` 的结果含 `serverInfo` 和 `capabilities`，`tools/list` 返回十一个工具。`notifications/initialized` 是通知，不回包。只发 `initialize` 时服务会等后续输入，用 `Ctrl+C` 结束。
+stdout 只有两行响应：`initialize` 的结果含 `serverInfo` 和 `capabilities`，`tools/list` 返回十五个工具。`notifications/initialized` 是通知，不回包。只发 `initialize` 时服务会等后续输入，用 `Ctrl+C` 结束。
 
 `tct mcp` 要求客户端先完成 `initialize`。未初始化时调用 `tools/list`、`tools/call`、`resources/read` 或 `prompts/get` 会收到错误码 `-32003` 和提示 `MCP 会话尚未初始化`。`initialize` 与 `ping` 不受此限制。
 
 核对工具名：
 
 ```bash
-printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"manual","version":"1"}}}' '{"jsonrpc":"2.0","method":"notifications/initialized"}' '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' | tct mcp | tail -1 | jq -r '.result.tools[].name'
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"manual","version":"1"}}}' '{"jsonrpc":"2.0","method":"notifications/initialized"}' '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' | tct mcp | tail -1 | jq -r '.result.tools[].name'
 ```
 
-输出十一个名字：`quickstart`、`plan`、`up`、`status`、`exec`、`check`、`down`、`logs`、`doctor`、`regions`、`list`。
+输出十五个名字：`quickstart`、`plan`、`up`、`status`、`exec`、`check`、`logs`、`doctor`、`regions`、`list`、`stop`、`restart`、`terminate`、`reap`、`down`。
 
 读取 `tct://skill` 可以得到操作手册，内容与 `tct skill show` 一致：
 
 ```bash
-printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"manual","version":"1"}}}' '{"jsonrpc":"2.0","method":"notifications/initialized"}' '{"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"tct://skill"}}' | tct mcp | tail -1 | jq -r '.result.contents[0].text' | head -20
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"manual","version":"1"}}}' '{"jsonrpc":"2.0","method":"notifications/initialized"}' '{"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"tct://skill"}}' | tct mcp | tail -1 | jq -r '.result.contents[0].text' | head -20
 ```
 
 查看客户端日志：
@@ -382,9 +399,9 @@ echo $TENCENTCLOUD_SECRET_ID
 常见原因：
 
 - 客户端找不到 `tct`：改用绝对路径。
-- 凭据缺失：MCP 进程不读取交互式 shell 的别名和未导出的变量。用 `tct init` 写入文件，或在客户端配置的 `env` 里设置 `TENCENTCLOUD_SECRET_ID` 和 `TENCENTCLOUD_SECRET_KEY`。
-- 状态目录权限错误：`chmod 700 ~/.local/state/tct`。
-- 端口被占用：调用 `up` 时显式传 `listen_port`，或把 `config.json` 的 `listen_port` 改成空闲端口。已创建的实例可以先运行 `tct restart --listen-port 1081` 换端口，再回到客户端调用 `status`。
+- 凭据缺失：MCP 进程不读取交互式 shell 的别名和未导出的变量。用 `tct init` 写入文件，或在客户端配置的 `env` 里设置 `TENCENTCLOUD_SECRET_ID`、`TENCENTCLOUD_SECRET_KEY` 和临时凭据需要的 `TENCENTCLOUD_SESSION_TOKEN`。
+- 配置目录、凭据目录或状态目录权限错误：运行 `chmod 700` 修正对应目录；配置文件或凭据文件权限错误：运行 `chmod 600` 修正对应文件。
+- 端口被占用：调用 `up` 或 `restart` 时显式传 `listen_port`，或把 `config.json` 的 `listen_port` 改成空闲端口。已创建的实例可以直接调用 `restart` 换端口，再调用 `status`。
 - 服务无响应：检查客户端是否把 stderr 当协议输出，`tct mcp` 只往 stdout 写协议消息。
 
 状态目录不一致时，先确认客户端实际使用的路径：
@@ -407,6 +424,6 @@ tct mcp --print-config codex --json
 
 - MCP 进程继承启动它的用户凭据，能力等于该用户直接运行 `tct`。
 - 工具可以创建和销毁云资源，客户端应限制可调用的工具集合。
-- SOCKS5 只监听回环地址，其他机器无法直接使用。
+- SOCKS5 只监听回环地址，其他机器无法直接使用。代理只支持 TCP CONNECT，默认最多 128 个并发连接，连接空闲 10 分钟后关闭。Linux 上代理校验本地 TCP 对端 UID 与当前用户一致；macOS 内核对 TCP 套接字不提供对端凭证，依靠回环绑定限制访问范围。
 - 状态文件含实例密码，权限 `0600`，不要通过资源接口外传。
 - 在 Agent 侧强制 `ttl` 和结束时的 `down`。`up` 不传 `ttl` 时实例不会自动过期。

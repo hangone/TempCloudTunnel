@@ -6,6 +6,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 )
 
 type paths struct {
@@ -18,12 +20,12 @@ type paths struct {
 }
 
 func resolvePaths(configured string) (paths, error) {
-	directory := configured
+	directory := strings.TrimSpace(configured)
 	if directory == "" {
-		directory = os.Getenv("TCT_STATE_DIR")
+		directory = strings.TrimSpace(os.Getenv("TCT_STATE_DIR"))
 	}
 	if directory == "" {
-		if xdg := os.Getenv("XDG_STATE_HOME"); xdg != "" {
+		if xdg := strings.TrimSpace(os.Getenv("XDG_STATE_HOME")); xdg != "" {
 			directory = filepath.Join(xdg, "tct")
 		} else {
 			home, err := os.UserHomeDir()
@@ -32,6 +34,9 @@ func resolvePaths(configured string) (paths, error) {
 			}
 			directory = filepath.Join(home, ".local", "state", "tct")
 		}
+	}
+	if expanded, err := expandPath(directory); err == nil {
+		directory = expanded
 	}
 	absolute, err := filepath.Abs(directory)
 	if err != nil {
@@ -56,6 +61,20 @@ func ensureStateDir(path string) error {
 		if err := os.Chmod(path, 0o700); err != nil {
 			return fail("STATE_DIR_PERMISSIONS_FAILED", "无法设置状态目录权限 %s：%v", path, err)
 		}
+		return nil
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return fail("STATE_DIR_CREATE_FAILED", "无法读取状态目录 %s：%v", path, err)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
+		return fail(
+			"STATE_DIR_PERMISSIONS_FAILED",
+			"状态目录 %s 的权限是 %04o，组和其他用户可访问，请运行 chmod 700 %s 修正。",
+			path,
+			info.Mode().Perm(),
+			path,
+		)
 	}
 	return nil
 }

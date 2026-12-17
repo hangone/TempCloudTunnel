@@ -157,6 +157,20 @@ func TestCompletionJSON(t *testing.T) {
 	}
 }
 
+func TestCompletionRejectsGlobalAndUnknownFlags(t *testing.T) {
+	for _, flag := range []string{"--config", "--state-dir", "--credentials", "--bogus"} {
+		var stdout, stderr bytes.Buffer
+		code := Run([]string{"completion", "bash", flag}, &stdout, &stderr)
+		if code != 2 {
+			t.Fatalf("completion %s 退出码 = %d，stdout = %s，stderr = %s", flag, code, stdout.String(), stderr.String())
+		}
+		result := decodePayload(t, stdout.Bytes())
+		if result.OK || result.Error == nil || result.Error.Code != "ARGUMENT_INVALID" {
+			t.Fatalf("completion %s 响应 = %#v", flag, result)
+		}
+	}
+}
+
 func TestInitNonInteractiveWithoutCredentials(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("TCT_CONFIG", filepath.Join(root, "config.json"))
@@ -449,7 +463,7 @@ func TestConfigHelpAfterValuedGlobalFlag(t *testing.T) {
 	}
 }
 
-func TestStatusWithoutStateReportsCredentialsError(t *testing.T) {
+func TestStatusWithoutStateOmitsCredentialsError(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("TCT_CONFIG", filepath.Join(root, "config.json"))
 	t.Setenv("TCT_STATE_DIR", filepath.Join(root, "state"))
@@ -463,12 +477,12 @@ func TestStatusWithoutStateReportsCredentialsError(t *testing.T) {
 	}
 	result := decodePayload(t, stdout.Bytes())
 	data := result.Data.(map[string]any)
-	if message, _ := data["credentials_error"].(string); message == "" {
-		t.Fatalf("status 缺少 credentials_error：%#v", data)
+	if _, exists := data["credentials_error"]; exists {
+		t.Fatalf("无本地状态时 status 包含 credentials_error：%#v", data)
 	}
 	cloudData := data["cloud"].(map[string]any)
-	if cloudData["state"] != "UNKNOWN" {
-		t.Fatalf("cloud.state = %v，期望 UNKNOWN", cloudData["state"])
+	if cloudData["state"] != nil || cloudData["present"] != nil || cloudData["reclaimed"] != false {
+		t.Fatalf("无本地状态时 cloud = %#v", cloudData)
 	}
 }
 

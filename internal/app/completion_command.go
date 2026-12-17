@@ -28,7 +28,7 @@ func runCompletion(args []string, stdout, stderr io.Writer) int {
 	if len(remaining) != 1 {
 		return renderFailure(stdout, "completion", &Error{
 			Code:     "ARGUMENT_INVALID",
-			Message:  "用法：tct completion bash|zsh|fish|powershell。",
+			Message:  "用法：tct completion bash|zsh|fish|powershell|pwsh。",
 			Hint:     hintForCode("ARGUMENT_INVALID"),
 			ExitCode: 2,
 		}, textOutput || (!jsonOutput && writerIsTerminal(stdout)))
@@ -40,6 +40,9 @@ func runCompletion(args []string, stdout, stderr io.Writer) int {
 		if typed, ok := err.(*completion.Error); ok {
 			code = typed.Code
 			message = typed.Message
+		}
+		if code == completion.CodeShellUnsupported {
+			message = "支持的 shell：bash、zsh、fish、powershell、pwsh。当前值：" + remaining[0]
 		}
 		return renderFailure(stdout, "completion", &Error{
 			Code:     code,
@@ -70,29 +73,17 @@ func parseCompletionArgs(args []string) ([]string, bool, bool, bool, *Error) {
 	remaining := make([]string, 0, len(args))
 	textOutput := false
 	jsonOutput := false
-	for index := 0; index < len(args); index++ {
-		argument := args[index]
+	for _, argument := range args {
 		if argument == "--help" || argument == "-h" {
 			return nil, false, false, true, nil
 		}
-		name, _, hasValue := strings.Cut(strings.TrimLeft(argument, "-"), "=")
 		switch {
 		case argument == "--json":
 			jsonOutput = true
 		case argument == "--text":
 			textOutput = true
-		case strings.HasPrefix(argument, "-") && (name == "config" || name == "state-dir" || name == "credentials"):
-			if !hasValue {
-				if index+1 >= len(args) {
-					return nil, false, false, false, &Error{
-						Code:     "ARGUMENT_INVALID",
-						Message:  "--" + name + " 需要路径参数。",
-						Hint:     hintForCode("ARGUMENT_INVALID"),
-						ExitCode: 2,
-					}
-				}
-				index++
-			}
+		case strings.HasPrefix(argument, "-") && argument != "-":
+			return nil, false, false, false, fail("ARGUMENT_INVALID", "未知 completion 参数：%s。", argument)
 		default:
 			remaining = append(remaining, argument)
 		}

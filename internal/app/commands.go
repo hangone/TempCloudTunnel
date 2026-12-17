@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"math/big"
 	"net"
@@ -19,17 +20,20 @@ import (
 	"time"
 
 	"github.com/hangone/TempCloudTunnel/internal/cloud"
+	"github.com/hangone/TempCloudTunnel/internal/config"
 	"github.com/hangone/TempCloudTunnel/internal/proxy"
 
 	tcerr "github.com/tencentcloud/tencentcloud-sdk-go/tencentcloud/common/errors"
 )
 
 const (
-	defaultListenHost = "127.0.0.1"
-	defaultListenPort = 1080
-	defaultInstance   = "TempCloudTunnel"
-	defaultSSHPort    = 22
-	maxProxyLogSize   = 4 * 1024 * 1024
+	defaultListenHost  = "127.0.0.1"
+	defaultListenPort  = 1080
+	defaultInstance    = "TempCloudTunnel"
+	defaultSSHSource   = "0.0.0.0/0"
+	defaultSSHPort     = 22
+	defaultWaitTimeout = 12 * time.Minute
+	maxProxyLogSize    = 4 * 1024 * 1024
 )
 
 // instanceUnconfirmed 识别云端未给出确定结论的情况，本地状态与安全组必须保留。
@@ -48,6 +52,14 @@ type commandContext struct {
 	Context         stdcontext.Context
 	Stdout          io.Writer
 	Stderr          io.Writer
+	Progress        func(string)
+	launchProxyHook func(launchOptions) (proxyState, error)
+}
+
+func (command *commandContext) progress(message string) {
+	if command.Progress != nil {
+		command.Progress(message)
+	}
 }
 
 // baseContext 返回命令的根上下文。CLI 与 watchdog 使用 background，MCP 使用客户端请求上下文。
@@ -63,14 +75,15 @@ func (command *commandContext) withTimeout(timeout time.Duration) (stdcontext.Co
 	return stdcontext.WithTimeout(command.baseContext(), timeout)
 }
 
-func (command *commandContext) run() (any, error) {
+func (command *commandContext) prepareCloud() error {
+	command.Creds, command.Scan, command.Resource, command.CredentialError = credentials{}, nil, nil, ""
 	name := command.Command
 	optional := name == "status" || name == "list" || name == "doctor" || name == "tui"
 	if optional || commandNeedsCloud(name, command.Paths, command.Options) {
 		creds, err := loadCredentials(command.Options.CredentialsPath)
 		if err == nil {
 			command.Creds = creds
-			client, clientErr := cloud.NewTencentClient(cloud.Credentials(creds))
+			client, clientErr := cloud.NewTencentClient(cloudCredentials(creds))
 			if clientErr != nil {
 				err = fail("CLOUD_CLIENT_FAILED", "无法创建腾讯云客户端：%v", clientErr)
 			} else {
@@ -79,13 +92,20 @@ func (command *commandContext) run() (any, error) {
 		}
 		if err != nil {
 			if !optional {
-				return nil, err
+				return err
 			}
 			command.CredentialError = err.Error()
 		}
 	}
+	return nil
+}
+
+func (command *commandContext) run() (any, error) {
+	if err := command.prepareCloud(); err != nil {
+		return nil, err
+	}
 	data, err := command.execute()
-	if err == nil && command.CredentialError != "" && name != "tui" {
+	if err == nil && command.CredentialError != "" && command.Command != "tui" && command.Command != "status" {
 		if object, ok := data.(map[string]any); ok {
 			object["credentials_error"] = command.CredentialError
 		}
@@ -105,6 +125,12 @@ func (command *commandContext) execute() (any, error) {
 		return nil, err
 	}
 	defer lock.Close()
+	if (command.Command != "reap" || !command.Options.ReapDryRun) &&
+		command.Resource == nil && command.Scan == nil && command.CredentialError == "" {
+		if err := command.prepareCloud(); err != nil {
+			return nil, err
+		}
+	}
 	return command.executeUnlocked()
 }
 
@@ -175,6 +201,7 @@ type commandOptions struct {
 	Text             bool
 	OutputMode       string
 	Output           string
+	Color            string
 	Region           string
 	Zone             string
 	InstanceType     string
@@ -185,6 +212,8 @@ type commandOptions struct {
 	Name             string
 	ListenHost       string
 	ListenPort       int
+	ListenHostSet    bool
+	ListenPortSet    bool
 	SSHUser          string
 	SSHPort          int
 	SSHBindAddress   string
@@ -216,6 +245,7 @@ type commandOptions struct {
 	QuickstartTTL    string
 	InitSecretID     string
 	InitSecretKey    string
+	InitToken        string
 	InitForce        bool
 	InitSkipVerify   bool
 	InitNonInteract  bool
@@ -235,10 +265,10 @@ func cloudInstanceName(label string) string {
 }
 
 func validateInstanceName(name string) *Error {
-	if len(name) > 64 {
+	if len(name) > 128 {
 		return fail(
 			"INSTANCE_NAME_TOO_LONG",
-			"腾讯云实例名称最长 64 个字符，当前为 %d 个字符。",
+			"腾讯云实例名称最长 128 个字符，当前为 %d 个字符。",
 			len(name),
 		)
 	}
@@ -384,6 +414,7 @@ func candidateView(candidate cloud.Candidate) map[string]any {
 }
 
 func (command *commandContext) plan() (any, error) {
+	command.progress("正在查询可售机型和小时价")
 	ctx, cancel := command.withTimeout(3 * time.Minute)
 	defer cancel()
 	candidates, queryErrors, err := command.scanCandidates(ctx, false)
@@ -408,15 +439,31 @@ func planView(candidates []cloud.Candidate, queryErrors []cloud.QueryError) map[
 }
 
 func (command *commandContext) up() (any, error) {
+	command.progress(boolLabel(command.Options.DryRun, "正在预览机型和费用", "正在检查实例和可用机型"))
 	return command.upWithCandidates(nil)
 }
 
 func (command *commandContext) startProxy(instance *machineState) (proxyState, error) {
-	return launchProxy(launchOptions{
+	return command.startProxyWithTimeout(instance, command.waitTimeout())
+}
+
+func (command *commandContext) startProxyWithTimeout(instance *machineState, waitTimeout time.Duration) (proxyState, error) {
+	if command.Command != "quickstart" {
+		command.progress("正在等待 SSH 就绪并启动本地代理")
+	}
+	if waitTimeout <= 0 {
+		waitTimeout = defaultWaitTimeout
+	}
+	launch := launchProxy
+	if command.launchProxyHook != nil {
+		launch = command.launchProxyHook
+	}
+	return launch(launchOptions{
 		State: instance, Paths: command.Paths, Context: command.baseContext(),
 		ListenHost: command.Options.ListenHost, ListenPort: command.Options.ListenPort,
 		SSHUser: instance.User, SSHPort: instance.SSHPort,
 		BindAddress: command.Options.SSHBindAddress, AcceptNewKey: command.Options.AcceptNewHostKey,
+		WaitTimeout: waitTimeout,
 	})
 }
 
@@ -428,23 +475,49 @@ func (command *commandContext) upWithCandidates(candidates []cloud.Candidate) (a
 	if command.Options.DryRun {
 		return command.dryRunPlan()
 	}
-	instance, created, err := command.ensureInstance(command.waitTimeout(), candidates)
+	waitTimeout := command.waitTimeout()
+	started := time.Now()
+	instance, created, err := command.ensureInstance(waitTimeout, candidates)
 	if err != nil {
 		return nil, err
 	}
-	if ttl > 0 {
-		instance.TTL = ttl.String()
-		instance.ExpiresAt = expiryTime(ttl)
+	if !created {
+		if ttl > 0 {
+			instance.TTL = ttl.String()
+			instance.ExpiresAt = expiryTime(ttl)
+		} else {
+			instance.TTL = ""
+			instance.ExpiresAt = ""
+		}
 	}
 	if err := saveMachineState(command.Paths.StateFile, instance); err != nil {
 		return nil, err
 	}
 	if command.Options.NoProxy {
+		stopped, stopErr := stopProxy(command.Paths.ProxyStatus)
+		current, inspectErr := inspectProxy(command.Paths.ProxyStatus)
+		if stopErr == nil && inspectErr != nil {
+			stopErr = inspectErr
+		}
+		if stopErr != nil {
+			details := map[string]any{
+				"instance":           instanceViewOf(instance),
+				"instance_preserved": true,
+				"proxy_stop_error":   stopErr.Error(),
+			}
+			appErr := failDetails("PROXY_STOP_FAILED", "停止现有代理失败，实例已保留。", details)
+			appErr.Hint = "检查代理进程后重试 tct stop，或运行 tct down 清理。"
+			return nil, appErr
+		}
+		if inspectErr != nil {
+			current = proxyState{State: "stopped"}
+		}
 		result := map[string]any{
 			"active":   false,
 			"reused":   !created,
+			"stopped":  stopped,
 			"instance": instanceViewOf(instance),
-			"proxy":    proxyViewOf(proxyState{State: "stopped"}),
+			"proxy":    proxyViewOf(proxyStateWithDefaults(current, command.Options.ListenHost, command.Options.ListenPort)),
 		}
 		if instance.ExpiresAt != "" {
 			result["expires_at"] = instance.ExpiresAt
@@ -452,24 +525,21 @@ func (command *commandContext) upWithCandidates(candidates []cloud.Candidate) (a
 		command.recordWatchdog(result, instance.ExpiresAt)
 		return result, nil
 	}
-	status, launchErr := command.startProxy(instance)
+	remaining := waitTimeout - time.Since(started)
+	if remaining <= 0 {
+		remaining = time.Second
+	}
+	status, launchErr := command.startProxyWithTimeout(instance, remaining)
 	if launchErr != nil {
-		if created {
-			if cleanupErr := command.cleanupInstance(stdcontext.Background(), instance); cleanupErr != nil {
-				return nil, failDetails("PROXY_START_FAILED", "代理启动失败，实例清理也失败。", map[string]any{
-					"proxy_error":   launchErr.Error(),
-					"cleanup_error": cleanupErr.Error(),
-					"instance_id":   instance.InstanceID,
-				})
-			}
-		}
-		return nil, launchErr
+		return nil, command.preserveInstanceAfterProxyFailure(instance, launchErr)
 	}
 	instance.ListenHost = command.Options.ListenHost
 	instance.ListenPort = status.ListenPort
 	if err := saveMachineState(command.Paths.StateFile, instance); err != nil {
+		_, stopErr := stopProxy(command.Paths.ProxyStatus)
 		if created {
-			if cleanupErr := command.cleanupInstance(stdcontext.Background(), instance); cleanupErr != nil {
+			cleanupErr := command.deleteInstanceAndGroup(stdcontext.Background(), instance)
+			if cleanupErr != nil {
 				return nil, failDetails("STATE_WRITE_FAILED", "保存实例状态失败，实例清理也失败。", map[string]any{
 					"state_error":   err.Error(),
 					"cleanup_error": cleanupErr.Error(),
@@ -477,7 +547,7 @@ func (command *commandContext) upWithCandidates(candidates []cloud.Candidate) (a
 				})
 			}
 		}
-		return nil, err
+		return nil, combineErrors(err, stopErr)
 	}
 	fingerprint, fingerprintErr := proxy.HostKeyFingerprint(command.Paths.KnownHosts, instance.IP, instance.SSHPort)
 	result := map[string]any{
@@ -500,9 +570,38 @@ func (command *commandContext) upWithCandidates(candidates []cloud.Candidate) (a
 	return result, nil
 }
 
+// preserveInstanceAfterProxyFailure 保留已创建的实例，返回可重试的代理启动错误。
+func (command *commandContext) preserveInstanceAfterProxyFailure(instance *machineState, launchErr error) error {
+	appErr, ok := launchErr.(*Error)
+	if !ok {
+		appErr = fail("PROXY_START_FAILED", "本地代理启动失败：%v", launchErr)
+	}
+	details, _ := appErr.Details.(map[string]any)
+	if details == nil {
+		details = map[string]any{}
+		if appErr.Details != nil {
+			details["proxy_error"] = appErr.Details
+		}
+	}
+	details["instance"] = instanceViewOf(instance)
+	details["instance_preserved"] = true
+	if instance.ExpiresAt != "" {
+		watchdog := map[string]any{"enabled": true, "expires_at": instance.ExpiresAt}
+		if err := startWatchdog(command.Paths, instance.ExpiresAt, command.Options.CredentialsPath); err != nil {
+			watchdog = map[string]any{"enabled": false, "error": err.Error(), "expires_at": instance.ExpiresAt}
+			details["watchdog_error"] = err.Error()
+		}
+		details["watchdog"] = watchdog
+	}
+	appErr.Details = details
+	appErr.Hint = "实例已保留。运行 tct logs 查看代理日志，运行 tct restart 重试启动代理，或运行 tct down 清理。"
+	return appErr
+}
+
 // recordWatchdog 启动 watchdog 并写入结构化结果，同时保留 watchdog_error 兼容旧调用方。
 func (command *commandContext) recordWatchdog(result map[string]any, expiresAt string) {
 	if expiresAt == "" {
+		_ = clearWatchdog(command.Paths)
 		result["watchdog"] = map[string]any{"enabled": false, "reason": "实例没有设置 TTL"}
 		return
 	}
@@ -518,7 +617,7 @@ func (command *commandContext) waitTimeout() time.Duration {
 	if command.Options.WaitTimeout > 0 {
 		return command.Options.WaitTimeout
 	}
-	return 12 * time.Minute
+	return defaultWaitTimeout
 }
 
 func (command *commandContext) bandwidth() int {
@@ -632,6 +731,23 @@ func (command *commandContext) ensureInstanceForRemote(timeout time.Duration) (*
 	if err != nil {
 		return nil, false, err
 	}
+	if command.Command == "shell" && command.Options.InstanceID != "" {
+		defer lock.Close()
+		state, err := loadMachineState(command.Paths.StateFile)
+		if err != nil {
+			return nil, false, err
+		}
+		if state == nil || state.InstanceID != command.Options.InstanceID || state.Region != command.Options.Region || stateExpired(state) {
+			return nil, false, fail("STATE_CHANGED", "实例记录已变更，请刷新面板。")
+		}
+		ctx, cancel := command.withTimeout(timeout)
+		defer cancel()
+		current, reclaimed, err := command.reusable(ctx, state)
+		if reclaimed {
+			return nil, false, fail("STATE_CHANGED", "实例已回收，请刷新面板。")
+		}
+		return current, false, err
+	}
 	instance, created, ensureErr := command.ensureInstance(timeout, nil)
 	if closeErr := lock.Close(); closeErr != nil && ensureErr == nil {
 		return nil, false, fail("STATE_LOCK_RELEASE_FAILED", "无法关闭状态目录锁文件：%v", closeErr)
@@ -643,6 +759,9 @@ func (command *commandContext) reconcilePendingRuns(ctx stdcontext.Context) erro
 	records, err := loadPendingRuns(command.Paths.StateDir)
 	if err != nil || len(records) == 0 {
 		return err
+	}
+	if command.Resource == nil {
+		return fail("CREDENTIALS_MISSING", "核对云端实例需要腾讯云凭据。")
 	}
 	if len(records) > 1 {
 		identifiers := make([]string, 0, len(records))
@@ -685,8 +804,12 @@ func (command *commandContext) reconcilePendingRuns(ctx stdcontext.Context) erro
 		return pendingConflict(record, current, instanceID, found)
 	}
 	if current == nil && found {
-		if err := saveMachineState(command.Paths.StateFile, record.machine(instanceID)); err != nil {
+		state := record.machine(instanceID)
+		if err := saveMachineState(command.Paths.StateFile, state); err != nil {
 			return err
+		}
+		if state.ExpiresAt != "" {
+			_ = startWatchdog(command.Paths, state.ExpiresAt, command.Options.CredentialsPath)
 		}
 	}
 	if !found && record.SecurityGroupOwned {
@@ -713,7 +836,8 @@ func (record pendingRun) machine(instanceID string) *machineState {
 		User: record.SSHUser, SSHPort: record.SSHPort, Password: record.Password, SSHSource: record.SSHSource,
 		SecurityGroup: record.SecurityGroup, SecurityGroupOwned: record.SecurityGroupOwned,
 		InstanceType: record.InstanceType, ImageID: record.ImageID, Arch: record.Arch,
-		PriceHour: record.Hourly, Created: record.CreatedAt,
+		PriceHour: record.Hourly, Created: record.CreatedAt, TTL: record.TTL, ExpiresAt: record.ExpiresAt,
+		ListenHost: record.ListenHost, ListenPort: record.ListenPort,
 	}
 }
 
@@ -781,6 +905,32 @@ func (command *commandContext) reusable(ctx stdcontext.Context, current *machine
 			map[string]any{"instance_id": current.InstanceID, "state": remote.State},
 		)
 	}
+	if remote.RestrictState != "" && remote.RestrictState != "NORMAL" {
+		return nil, false, failDetails(
+			"INSTANCE_RESTRICTED",
+			fmt.Sprintf("现有实例 %s 处于受限状态 %s，无法复用。", current.InstanceID, remote.RestrictState),
+			map[string]any{
+				"instance_id":            current.InstanceID,
+				"state":                  remote.State,
+				"restrict_state":         remote.RestrictState,
+				"latest_operation":       remote.LatestOperation,
+				"latest_operation_state": remote.LatestOperationState,
+			},
+		)
+	}
+	if strings.EqualFold(remote.LatestOperationState, "FAILED") {
+		return nil, false, failDetails(
+			"INSTANCE_OPERATION_FAILED",
+			fmt.Sprintf("现有实例 %s 最近一次操作 %s 失败，无法复用。", current.InstanceID, remote.LatestOperation),
+			map[string]any{
+				"instance_id":            current.InstanceID,
+				"state":                  remote.State,
+				"restrict_state":         remote.RestrictState,
+				"latest_operation":       remote.LatestOperation,
+				"latest_operation_state": remote.LatestOperationState,
+			},
+		)
+	}
 	if remote.IP != "" {
 		current.IP = remote.IP
 	}
@@ -815,13 +965,30 @@ func reclaimedInstanceState(state string) bool {
 }
 
 func (command *commandContext) createInstance(ctx stdcontext.Context, candidates []cloud.Candidate) (*machineState, error) {
+	if command.Command == "up" {
+		command.progress("正在创建抢占式实例，通常需要 1 到 3 分钟")
+	}
+	ttl, ttlErr := parseTTL(command.Options.TTL)
+	if ttlErr != nil {
+		return nil, ttlErr
+	}
+	expiresAt := expiryTime(ttl)
+	ttlText := ""
+	if ttl > 0 {
+		ttlText = ttl.String()
+	}
 	sourceIP, err := resolveSourceIP(ctx, command.Options.SSHSource)
 	if err != nil {
 		return nil, err
 	}
 	groups := map[string]string{}
 	var lastError error
-	for _, candidate := range candidates[:min(15, len(candidates))] {
+	for _, candidate := range candidates {
+		token, err := newRunID()
+		if err != nil {
+			command.cleanupGroups(stdcontext.Background(), groups)
+			return nil, err
+		}
 		groupID := command.Options.SecurityGroupID
 		ownedGroup := groupID == ""
 		if ownedGroup {
@@ -834,6 +1001,7 @@ func (command *commandContext) createInstance(ctx stdcontext.Context, candidates
 					sourceIP,
 					groupName,
 					command.Options.SSHPort,
+					token,
 				)
 				if err != nil {
 					lastError = err
@@ -847,11 +1015,6 @@ func (command *commandContext) createInstance(ctx stdcontext.Context, candidates
 			}
 		}
 		password, err := generatePassword()
-		if err != nil {
-			command.cleanupGroups(stdcontext.Background(), groups)
-			return nil, err
-		}
-		token, err := newRunID()
 		if err != nil {
 			command.cleanupGroups(stdcontext.Background(), groups)
 			return nil, err
@@ -872,6 +1035,11 @@ func (command *commandContext) createInstance(ctx stdcontext.Context, candidates
 			SecurityGroupOwned: ownedGroup,
 			SSHSource:          sourceIP,
 			Password:           password,
+			CreatedAt:          now(),
+			TTL:                ttlText,
+			ExpiresAt:          expiresAt,
+			ListenHost:         defaultIfEmpty(command.Options.ListenHost, defaultListenHost),
+			ListenPort:         command.Options.ListenPort,
 		}
 		if err := savePendingRun(command.Paths.StateDir, pendingRecord); err != nil {
 			command.cleanupGroups(stdcontext.Background(), groups)
@@ -915,9 +1083,15 @@ func (command *commandContext) createInstance(ctx stdcontext.Context, candidates
 			instanceID = recoveredID
 		}
 		state := pendingRecord.machine(instanceID)
-		state.Name, state.Created = command.Options.Name, now()
+		state.Name = pendingRecord.InstanceName
+		if state.Created == "" {
+			state.Created = now()
+		}
 		if err := command.saveCreatedInstance(state); err != nil {
 			return nil, err
+		}
+		if state.ExpiresAt != "" {
+			_ = startWatchdog(command.Paths, state.ExpiresAt, command.Options.CredentialsPath)
 		}
 		_ = removePendingRun(command.Paths.StateDir, token)
 		_ = removeIfExists(command.securityGroupRecordPath(candidate.Region))
@@ -928,20 +1102,44 @@ func (command *commandContext) createInstance(ctx stdcontext.Context, candidates
 			_ = saveMachineState(command.Paths.StateFile, state)
 		})
 		if err != nil {
-			cleanupErr := command.deleteInstanceAndGroup(stdcontext.Background(), state)
-			if cleanupErr != nil {
-				return nil, failDetails("INSTANCE_READY_FAILED", "实例创建后未能就绪，实例清理也失败。", map[string]any{
-					"instance_id":   instanceID,
-					"region":        candidate.Region,
-					"error":         err.Error(),
-					"cleanup_error": cleanupErr.Error(),
+			terminal := errors.Is(err, cloud.ErrInstanceNotFound) ||
+				state.CloudState == "LAUNCH_FAILED" || state.CloudState == "TERMINATED"
+			if terminal {
+				cleanupErr := command.deleteInstanceAndGroup(stdcontext.Background(), state)
+				if cleanupErr != nil {
+					return nil, failDetails("INSTANCE_READY_FAILED", "实例创建后未能就绪，实例清理也失败。", map[string]any{
+						"instance_id":   instanceID,
+						"region":        candidate.Region,
+						"error":         err.Error(),
+						"cleanup_error": cleanupErr.Error(),
+					})
+				}
+				return nil, failDetails("INSTANCE_READY_FAILED", "实例创建后未能就绪。", map[string]any{
+					"instance_id": instanceID,
+					"region":      candidate.Region,
+					"error":       err.Error(),
 				})
 			}
-			return nil, failDetails("INSTANCE_READY_FAILED", "实例创建后未能就绪。", map[string]any{
-				"instance_id": instanceID,
-				"region":      candidate.Region,
-				"error":       err.Error(),
-			})
+			saveErr := saveMachineState(command.Paths.StateFile, state)
+			details := map[string]any{
+				"instance_id":        instanceID,
+				"region":             candidate.Region,
+				"error":              err.Error(),
+				"cloud_state":        state.CloudState,
+				"instance_preserved": true,
+			}
+			if saveErr != nil {
+				details["state_error"] = saveErr.Error()
+			} else if state.ExpiresAt != "" {
+				if watchdogErr := startWatchdog(command.Paths, state.ExpiresAt, command.Options.CredentialsPath); watchdogErr != nil {
+					details["watchdog_error"] = watchdogErr.Error()
+				} else {
+					details["watchdog"] = map[string]any{"enabled": true, "expires_at": state.ExpiresAt}
+				}
+			}
+			readyErr := failDetails("INSTANCE_READY_FAILED", "实例创建后未能就绪，实例已保留。", details)
+			readyErr.Hint = "实例已保留。运行 tct status 查看实例状态，运行 tct restart 重试启动代理，或运行 tct down 清理。"
+			return nil, readyErr
 		}
 		state.IP = remote.IP
 		state.CloudState = remote.State
@@ -1114,7 +1312,7 @@ func (command *commandContext) deleteOwnedGroup(ctx stdcontext.Context, state *m
 		if err == nil {
 			return removeIfExists(command.securityGroupRecordPath(state.Region))
 		}
-		if attempt == 20 {
+		if attempt == 20 || !cloud.IsRetryableError(err) {
 			return err
 		}
 		select {
@@ -1125,21 +1323,51 @@ func (command *commandContext) deleteOwnedGroup(ctx stdcontext.Context, state *m
 	}
 }
 
+var terminationRetryInterval = 2 * time.Second
+
+func terminateInstanceWithRetry(
+	ctx stdcontext.Context,
+	resource cloud.ResourceAPI,
+	region string,
+	instanceID string,
+) error {
+	for {
+		err := resource.TerminateInstance(ctx, region, instanceID)
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, cloud.ErrInstanceTerminationPending) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(terminationRetryInterval):
+		}
+	}
+}
+
 func (command *commandContext) deleteInstanceAndGroup(ctx stdcontext.Context, state *machineState) error {
 	cleanupCtx, cancel := stdcontext.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	var cleanupErrors []string
-	terminateErr := command.Resource.TerminateInstance(cleanupCtx, state.Region, state.InstanceID)
+	terminateErr := terminateInstanceWithRetry(cleanupCtx, command.Resource, state.Region, state.InstanceID)
+	protected := errors.Is(terminateErr, cloud.ErrInstanceProtected)
 	if terminateErr != nil {
 		cleanupErrors = append(cleanupErrors, "终止实例："+terminateErr.Error())
 	}
-	waitErr := command.Resource.WaitForTerminated(cleanupCtx, state.Region, state.InstanceID)
-	if waitErr != nil {
-		cleanupErrors = append(cleanupErrors, "等待实例终止："+waitErr.Error())
-	}
-	if waitErr == nil && state.SecurityGroupOwned && state.SecurityGroup != "" {
-		if err := command.deleteOwnedGroup(cleanupCtx, state); err != nil {
-			cleanupErrors = append(cleanupErrors, fmt.Sprintf("删除安全组 %s：%v", state.SecurityGroup, err))
+	if !protected {
+		waitErr := command.Resource.WaitForTerminated(cleanupCtx, state.Region, state.InstanceID)
+		if waitErr != nil {
+			cleanupErrors = append(cleanupErrors, "等待实例终止："+waitErr.Error())
+		}
+		if waitErr == nil && state.SecurityGroupOwned && state.SecurityGroup != "" {
+			groupCtx, groupCancel := stdcontext.WithTimeout(stdcontext.Background(), 70*time.Second)
+			err := command.deleteOwnedGroup(groupCtx, state)
+			groupCancel()
+			if err != nil {
+				cleanupErrors = append(cleanupErrors, fmt.Sprintf("删除安全组 %s：%v", state.SecurityGroup, err))
+			}
 		}
 	}
 	if len(cleanupErrors) > 0 {
@@ -1151,8 +1379,9 @@ func (command *commandContext) deleteInstanceAndGroup(ctx stdcontext.Context, st
 }
 
 func (command *commandContext) cleanupInstance(ctx stdcontext.Context, state *machineState) error {
-	_, _ = stopProxy(command.Paths.ProxyStatus)
-	return command.deleteInstanceAndGroup(ctx, state)
+	_, stopErr := stopProxy(command.Paths.ProxyStatus)
+	cleanupErr := command.deleteInstanceAndGroup(ctx, state)
+	return combineErrors(stopErr, cleanupErr)
 }
 
 func (command *commandContext) status() (any, error) {
@@ -1190,8 +1419,27 @@ func (command *commandContext) status() (any, error) {
 			"reclaimed": false,
 		},
 	}
+	if pending, pendingErr := loadPendingRuns(command.Paths.StateDir); pendingErr == nil && len(pending) > 0 {
+		entries := make([]map[string]any, 0, len(pending))
+		for _, record := range pending {
+			entries = append(entries, map[string]any{
+				"run_id":         record.RunID,
+				"region":         record.Region,
+				"instance_name":  record.InstanceName,
+				"created_at":     record.CreatedAt,
+				"security_group": record.SecurityGroup,
+				"pending_file":   pendingRunPath(command.Paths.StateDir, record.RunID),
+			})
+		}
+		result["pending"] = entries
+	} else if pendingErr != nil {
+		result["pending_error"] = pendingErr.Error()
+	}
 	if proxyErr != nil {
 		result["proxy_error"] = proxyErr.Error()
+	}
+	if state == nil {
+		return result, nil
 	}
 	if command.Resource == nil && command.CredentialError != "" {
 		result["credentials_error"] = command.CredentialError
@@ -1201,9 +1449,6 @@ func (command *commandContext) status() (any, error) {
 			"reclaimed": false,
 			"error":     "没有可用的腾讯云凭据，未查询云端状态。",
 		}
-	}
-	if state == nil {
-		return result, nil
 	}
 	view := instanceViewOf(state)
 	if state.ExpiresAt != "" {
@@ -1219,29 +1464,36 @@ func (command *commandContext) status() (any, error) {
 			view.CloudState = "NOT_FOUND"
 		} else if instanceUnconfirmed(queryErr) {
 			result["cloud"] = map[string]any{
-				"present": nil,
-				"state":   "UNKNOWN",
-				"error":   queryErr.Error(),
+				"present":   nil,
+				"state":     "UNKNOWN",
+				"reclaimed": false,
+				"error":     queryErr.Error(),
 			}
 		} else if queryErr != nil {
 			result["cloud"] = map[string]any{
-				"present": nil,
-				"state":   nil,
-				"error":   queryErr.Error(),
+				"present":   nil,
+				"state":     nil,
+				"reclaimed": false,
+				"error":     queryErr.Error(),
 			}
 		} else if remote == nil {
 			result["cloud"] = map[string]any{
-				"present": nil,
-				"state":   "UNKNOWN",
-				"error":   "腾讯云没有返回实例记录",
+				"present":   nil,
+				"state":     "UNKNOWN",
+				"reclaimed": false,
+				"error":     "腾讯云没有返回实例记录",
 			}
 		} else {
 			view.CloudState = remote.State
 			if remote.IP != "" {
 				view.IP = remote.IP
 			}
-			result["cloud"] = map[string]any{"present": true, "state": remote.State, "reclaimed": false}
-			result["active"] = remote.State == "RUNNING" &&
+			reclaimed := reclaimedInstanceState(remote.State)
+			cloudInfo := cloudInstanceView(remote)
+			cloudInfo["present"] = !reclaimed
+			cloudInfo["reclaimed"] = reclaimed
+			result["cloud"] = cloudInfo
+			result["active"] = !reclaimed && remote.State == "RUNNING" &&
 				proxyCurrent.State == "running" &&
 				proxyCurrent.InstanceID == state.InstanceID
 		}
@@ -1272,6 +1524,47 @@ func instanceViewOf(state *machineState) instanceView {
 		Created:       state.Created,
 		CloudState:    state.CloudState,
 	}
+}
+
+func cloudInstanceView(remote *cloud.RemoteInstance) map[string]any {
+	view := map[string]any{"state": remote.State}
+	if remote.Zone != "" {
+		view["zone"] = remote.Zone
+	}
+	if remote.InstanceType != "" {
+		view["instance_type"] = remote.InstanceType
+	}
+	if remote.InstanceChargeType != "" {
+		view["instance_charge_type"] = remote.InstanceChargeType
+	}
+	if remote.RestrictState != "" {
+		view["restrict_state"] = remote.RestrictState
+	}
+	if remote.LatestOperation != "" {
+		view["latest_operation"] = remote.LatestOperation
+	}
+	if remote.LatestOperationState != "" {
+		view["latest_operation_state"] = remote.LatestOperationState
+	}
+	if remote.DisableApiTermination {
+		view["disable_api_termination"] = true
+	}
+	if len(remote.SecurityGroupIds) > 0 {
+		view["security_group_ids"] = remote.SecurityGroupIds
+	}
+	if len(remote.IPv6Addresses) > 0 {
+		view["ipv6_addresses"] = remote.IPv6Addresses
+	}
+	if remote.RunID != "" {
+		view["run_id"] = remote.RunID
+	}
+	if remote.ManagedBy != "" {
+		view["managed_by"] = remote.ManagedBy
+	}
+	if len(remote.Tags) > 0 {
+		view["tags"] = remote.Tags
+	}
+	return view
 }
 
 func proxyViewOf(state proxyState) proxyView {
@@ -1315,6 +1608,7 @@ func socksURL(host string, port int) string {
 }
 
 func (command *commandContext) down() (any, error) {
+	command.progress("正在核对实例并清理代理和云资源")
 	ctx, cancel := command.withTimeout(4 * time.Minute)
 	defer cancel()
 	if err := command.reconcilePendingRunsForDown(ctx); err != nil {
@@ -1325,6 +1619,17 @@ func (command *commandContext) down() (any, error) {
 		return nil, err
 	}
 	proxyStopped, proxyStopErr := stopProxy(command.Paths.ProxyStatus)
+	proxyCurrent, proxyInspectErr := inspectProxy(command.Paths.ProxyStatus)
+	if proxyInspectErr != nil || proxyStopErr != nil {
+		message := ""
+		if proxyStopErr != nil {
+			message = proxyStopErr.Error()
+		} else {
+			message = proxyInspectErr.Error()
+		}
+		proxyCurrent = proxyState{State: "unknown", LastError: message}
+	}
+	proxyView := proxyViewOf(proxyStateWithDefaults(proxyCurrent, command.Options.ListenHost, command.Options.ListenPort))
 	if state == nil {
 		var orphanErr error
 		if command.Resource != nil {
@@ -1334,15 +1639,19 @@ func (command *commandContext) down() (any, error) {
 		if proxyStopErr != nil || orphanErr != nil {
 			return nil, combineErrors(proxyStopErr, orphanErr)
 		}
+		_ = removeIfExists(command.Paths.ProxyStatus)
 		return map[string]any{
 			"stopped":        proxyStopped,
-			"proxy":          proxyViewOf(proxyState{State: "stopped"}),
+			"proxy":          proxyView,
 			"instance":       nil,
 			"security_group": nil,
 		}, nil
 	}
 	if state.InstanceID == "" || state.Region == "" {
 		return nil, combineErrors(proxyStopErr, fail("STATE_INCOMPLETE", "状态文件缺少 instance_id 或 region。"))
+	}
+	if command.Resource == nil {
+		return nil, combineErrors(proxyStopErr, fail("CREDENTIALS_MISSING", "清理云端实例需要腾讯云凭据。"))
 	}
 	if err := saveMachineState(command.Paths.StateFile, state); err != nil {
 		return nil, combineErrors(proxyStopErr, err)
@@ -1356,33 +1665,45 @@ func (command *commandContext) down() (any, error) {
 	remote, describeErr := command.Resource.DescribeInstance(ctx, state.Region, state.InstanceID)
 	instanceNotFound := errors.Is(describeErr, cloud.ErrInstanceNotFound)
 	unconfirmed := instanceUnconfirmed(describeErr)
-	if describeErr != nil {
+	if describeErr != nil && !instanceNotFound {
 		cloudErrors = append(cloudErrors, "查询实例："+describeErr.Error())
 	}
 	if describeErr == nil && remote == nil {
 		unconfirmed = true
 		cloudErrors = append(cloudErrors, "查询实例：腾讯云没有返回实例记录，无法确认实例状态。")
 	}
-	terminated := instanceNotFound || (describeErr == nil && remote != nil && remote.State == "TERMINATED")
-	if describeErr == nil && remote != nil && remote.State != "TERMINATED" {
-		if err := command.Resource.TerminateInstance(ctx, state.Region, state.InstanceID); err != nil {
+	terminated := instanceNotFound || (describeErr == nil && remote != nil && reclaimedInstanceState(remote.State))
+	protected := false
+	if describeErr == nil && remote != nil && !reclaimedInstanceState(remote.State) {
+		if remote.DisableApiTermination {
+			protected = true
+			cloudErrors = append(cloudErrors, "终止实例：实例已开启销毁保护。")
+		} else if err := terminateInstanceWithRetry(ctx, command.Resource, state.Region, state.InstanceID); err != nil {
 			cloudErrors = append(cloudErrors, "终止实例："+err.Error())
-		} else if err := command.Resource.WaitForTerminated(ctx, state.Region, state.InstanceID); err != nil {
-			cloudErrors = append(cloudErrors, "等待实例终止："+err.Error())
-			if instanceUnconfirmed(err) {
-				unconfirmed = true
+			if errors.Is(err, cloud.ErrInstanceProtected) {
+				protected = true
 			}
-		} else {
-			terminated = true
+		}
+		if !protected {
+			if err := command.Resource.WaitForTerminated(ctx, state.Region, state.InstanceID); err != nil {
+				cloudErrors = append(cloudErrors, "等待实例终止："+err.Error())
+				if instanceUnconfirmed(err) {
+					unconfirmed = true
+				}
+			} else {
+				terminated = true
+			}
 		}
 	}
-	if !terminated && !unconfirmed && describeErr == nil && remote != nil {
+	if !terminated && !unconfirmed && !protected && describeErr == nil && remote != nil {
 		unconfirmed = true
 	}
 	groupDeleted := false
 	var groupError error
 	if terminated && state.SecurityGroup != "" && state.SecurityGroupOwned {
-		groupError = command.deleteOwnedGroup(ctx, state)
+		groupCtx, groupCancel := stdcontext.WithTimeout(stdcontext.Background(), 70*time.Second)
+		groupError = command.deleteOwnedGroup(groupCtx, state)
+		groupCancel()
 		groupDeleted = groupError == nil
 	}
 	cloudState := "UNKNOWN"
@@ -1394,10 +1715,12 @@ func (command *commandContext) down() (any, error) {
 	}
 	if terminated {
 		status = "TERMINATED"
+	} else if protected {
+		status = "PROTECTED"
 	}
 	result := map[string]any{
 		"stopped": proxyStopped,
-		"proxy":   proxyViewOf(proxyState{State: "stopped"}),
+		"proxy":   proxyView,
 		"instance": map[string]any{
 			"id":                  state.InstanceID,
 			"region":              state.Region,
@@ -1450,7 +1773,9 @@ func (command *commandContext) down() (any, error) {
 	}
 	var cloudError error
 	if len(cloudErrors) > 0 {
-		if unconfirmed {
+		if protected {
+			cloudError = failDetails("INSTANCE_PROTECTED", "实例开启了销毁保护，需要先在腾讯云控制台关闭保护。", result)
+		} else if unconfirmed {
 			cloudError = failDetails("INSTANCE_QUERY_UNCONFIRMED", "查询结果不明确，云端资源清理未完成。", result)
 		} else {
 			cloudError = failDetails("INSTANCE_CLEANUP_FAILED", "云端资源清理未完成。", result)
@@ -1476,10 +1801,59 @@ func combineErrors(first, second error) error {
 	case second == nil:
 		return first
 	}
-	if appErr, ok := first.(*Error); ok {
-		return failDetails(appErr.Code, first.Error()+"；"+second.Error(), appErr.Details)
+	var firstApp, secondApp *Error
+	firstIsApp := errors.As(first, &firstApp)
+	secondIsApp := errors.As(second, &secondApp)
+	if firstIsApp || secondIsApp {
+		primary := firstApp
+		if !firstIsApp {
+			primary = secondApp
+		}
+		details := primary.Details
+		if firstIsApp && secondIsApp {
+			details = mergeSecondaryError(details, secondApp)
+		}
+		return &Error{
+			Code:     primary.Code,
+			Message:  first.Error() + "；" + second.Error(),
+			Details:  details,
+			Hint:     primary.Hint,
+			ExitCode: primary.ExitCode,
+			Cause:    errors.Join(first, second),
+		}
 	}
-	return fmt.Errorf("%v；%v", first, second)
+	return &combinedError{first: first, second: second}
+}
+
+func mergeSecondaryError(details any, secondary *Error) map[string]any {
+	merged := map[string]any{}
+	if existing, ok := details.(map[string]any); ok {
+		maps.Copy(merged, existing)
+	} else if details != nil {
+		merged["primary_error"] = details
+	}
+	entry := map[string]any{"code": secondary.Code, "message": secondary.Message}
+	if secondary.Details != nil {
+		entry["details"] = secondary.Details
+	}
+	if secondary.Hint != "" {
+		entry["hint"] = secondary.Hint
+	}
+	items, _ := merged["secondary_errors"].([]any)
+	merged["secondary_errors"] = append(items, entry)
+	return merged
+}
+
+type combinedError struct {
+	first, second error
+}
+
+func (err *combinedError) Error() string {
+	return err.first.Error() + "；" + err.second.Error()
+}
+
+func (err *combinedError) Unwrap() []error {
+	return []error{err.first, err.second}
 }
 
 func (command *commandContext) doctor() (any, error) {
@@ -1487,6 +1861,49 @@ func (command *commandContext) doctor() (any, error) {
 		{"name": "go", "ok": true, "value": runtime.Version()},
 		{"name": "platform", "ok": true, "value": runtime.GOOS + "/" + runtime.GOARCH},
 	}
+	configPath, configPathErr := config.Path(command.Options.ConfigPath)
+	configFileCheck := map[string]any{"name": "config_file", "ok": true, "value": configPath}
+	configDirCheck := map[string]any{"name": "config_dir", "ok": true, "value": filepath.Dir(configPath)}
+	if configPathErr != nil {
+		configFileCheck["ok"] = false
+		configFileCheck["error"] = configPathErr.Error()
+		configDirCheck["ok"] = false
+		configDirCheck["error"] = configPathErr.Error()
+	} else {
+		directory := filepath.Dir(configPath)
+		if dirInfo, dirErr := os.Stat(directory); dirErr == nil {
+			if !dirInfo.IsDir() {
+				configDirCheck["ok"] = false
+				configDirCheck["error"] = "配置目录路径不是目录"
+			} else if runtime.GOOS != "windows" && dirInfo.Mode().Perm()&0o077 != 0 {
+				configDirCheck["ok"] = false
+				configDirCheck["error"] = fmt.Sprintf("配置目录权限是 %04o，需要 0700", dirInfo.Mode().Perm())
+			}
+		} else if !errors.Is(dirErr, os.ErrNotExist) {
+			configDirCheck["ok"] = false
+			configDirCheck["error"] = dirErr.Error()
+		}
+		info, statErr := os.Lstat(configPath)
+		switch {
+		case errors.Is(statErr, os.ErrNotExist):
+			configFileCheck["warning"] = "配置文件不存在，使用默认配置"
+		case statErr != nil:
+			configFileCheck["ok"] = false
+			configFileCheck["error"] = statErr.Error()
+		case !info.Mode().IsRegular():
+			configFileCheck["ok"] = false
+			configFileCheck["error"] = "配置文件必须是普通文件"
+		case runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0:
+			configFileCheck["ok"] = false
+			configFileCheck["error"] = fmt.Sprintf("配置文件权限是 %04o，需要 0600", info.Mode().Perm())
+		default:
+			if _, loadErr := config.Load(command.Options.ConfigPath); loadErr != nil {
+				configFileCheck["ok"] = false
+				configFileCheck["error"] = loadErr.Error()
+			}
+		}
+	}
+	checks = append(checks, configDirCheck, configFileCheck)
 	stateDirectory := command.Paths.StateDir
 	ensureErr := ensureStateDir(stateDirectory)
 	info, statErr := os.Stat(stateDirectory)
@@ -1498,6 +1915,9 @@ func (command *commandContext) doctor() (any, error) {
 		stateError = statErr.Error()
 	} else if info == nil || !info.IsDir() {
 		stateError = "状态路径不是目录"
+	} else if info.Mode().Perm()&0o077 != 0 {
+		stateOK = false
+		stateError = fmt.Sprintf("状态目录权限是 %04o，需要 0700", info.Mode().Perm())
 	} else if probeErr := probeStateDirWritable(stateDirectory); probeErr != nil {
 		stateOK = false
 		stateError = "状态目录无法写入：" + probeErr.Error()
@@ -1563,19 +1983,34 @@ func (command *commandContext) doctor() (any, error) {
 		checks = append(checks, check)
 	}
 	proxyState, proxyErr := inspectProxy(command.Paths.ProxyStatus)
-	checks = append(checks, map[string]any{
+	proxyCheck := map[string]any{
 		"name":  "proxy_status",
 		"ok":    proxyErr == nil,
 		"value": proxyState,
-	})
-	if proxyErr != nil {
-		checks[len(checks)-1]["error"] = proxyErr.Error()
 	}
+	if proxyErr != nil {
+		proxyCheck["error"] = proxyErr.Error()
+	} else {
+		switch proxyState.State {
+		case "failed", "stale", "unknown":
+			proxyCheck["ok"] = false
+			message := proxyState.LastError
+			if message == "" {
+				message = "代理状态为 " + proxyState.State
+			}
+			proxyCheck["error"] = message
+		case "stopped":
+			proxyCheck["warning"] = "代理未运行"
+		case "starting":
+			proxyCheck["warning"] = "代理正在启动"
+		}
+	}
+	checks = append(checks, proxyCheck)
 	busy := !portAvailable(command.Options.ListenHost, command.Options.ListenPort)
-	ownedPort := proxyState.State == "running" &&
+	ownedPort := (proxyState.State == "running" || proxyState.State == "starting") &&
 		proxyState.ListenHost == command.Options.ListenHost &&
 		proxyState.ListenPort == command.Options.ListenPort
-	checks = append(checks, map[string]any{
+	portCheck := map[string]any{
 		"name": "default_port",
 		"ok":   ownedPort || !busy,
 		"value": map[string]any{
@@ -1583,7 +2018,11 @@ func (command *commandContext) doctor() (any, error) {
 			"port": command.Options.ListenPort,
 			"busy": busy,
 		},
-	})
+	}
+	if !ownedPort && busy {
+		portCheck["error"] = fmt.Sprintf("监听地址 %s:%d 已被其他进程占用", command.Options.ListenHost, command.Options.ListenPort)
+	}
+	checks = append(checks, portCheck)
 	ready := true
 	for _, check := range checks {
 		if !boolValue(check["ok"]) {
@@ -1791,9 +2230,17 @@ func randomSuffix() string {
 	return string(bytes)
 }
 
+var (
+	sourceIPServices   = []string{"https://api.ipify.org", "https://checkip.amazonaws.com", "https://ifconfig.me/ip"}
+	sourceIPHTTPClient = &http.Client{Timeout: 6 * time.Second}
+)
+
 func resolveSourceIP(ctx stdcontext.Context, source string) (string, error) {
 	source = strings.TrimSpace(source)
-	if source != "" && source != "auto" {
+	if source == "" {
+		return defaultSSHSource, nil
+	}
+	if source != "auto" {
 		ip, network, err := net.ParseCIDR(source)
 		if err == nil {
 			if ip.To4() == nil || network.IP.To4() == nil {
@@ -1802,17 +2249,20 @@ func resolveSourceIP(ctx stdcontext.Context, source string) (string, error) {
 			return network.String(), nil
 		}
 		parsed := net.ParseIP(source)
-		if parsed == nil || parsed.To4() == nil {
+		if parsed == nil {
 			return "", failDetails(
 				"SOURCE_IP_INVALID",
 				fmt.Sprintf("SSH 来源地址无效：%s", source),
 				map[string]any{"source": source},
 			)
 		}
+		if parsed.To4() == nil {
+			return "", fail("SOURCE_IP_NOT_IPV4", "腾讯云安全组 SSH 来源需要 IPv4 地址或网段。")
+		}
 		return parsed.To4().String() + "/32", nil
 	}
-	services := []string{"https://api.ipify.org", "https://checkip.amazonaws.com", "https://ifconfig.me/ip"}
-	client := &http.Client{Timeout: 6 * time.Second}
+	services := sourceIPServices
+	client := sourceIPHTTPClient
 	for _, service := range services {
 		if err := ctx.Err(); err != nil {
 			return "", err
@@ -1827,7 +2277,7 @@ func resolveSourceIP(ctx stdcontext.Context, source string) (string, error) {
 		}
 		body, readErr := io.ReadAll(io.LimitReader(response.Body, 64))
 		_ = response.Body.Close()
-		if readErr != nil {
+		if readErr != nil || response.StatusCode < 200 || response.StatusCode >= 300 {
 			continue
 		}
 		ip := net.ParseIP(strings.TrimSpace(string(body)))
@@ -1845,9 +2295,6 @@ func resolveSourceIP(ctx stdcontext.Context, source string) (string, error) {
 func normalizeListenOptions(command string, options *commandOptions) error {
 	if options.ListenHost == "" {
 		options.ListenHost = defaultListenHost
-	}
-	if options.ListenPort == 0 {
-		options.ListenPort = defaultListenPort
 	}
 	if options.ListenPort < 1 || options.ListenPort > 65535 {
 		return fail("LISTEN_PORT_INVALID", "--listen-port 必须在 1 到 65535 之间。")
@@ -1883,7 +2330,13 @@ func normalizeListenOptions(command string, options *commandOptions) error {
 		)
 	}
 	if math.IsNaN(options.MaxHourly) || math.IsInf(options.MaxHourly, 0) || options.MaxHourly < 0 {
-		return fail("MAX_HOURLY_INVALID", "--max-hourly 必须大于零。")
+		return fail("MAX_HOURLY_INVALID", "--max-hourly 必须是大于等于 0 的有限十进制数，0 表示不限制。")
+	}
+	if command == "exec" && options.ExecTimeout < 0 {
+		return fail("DURATION_INVALID", "--timeout 不能为负数。")
+	}
+	if command == "check" && options.CheckTimeout < 0 {
+		return fail("DURATION_INVALID", "--timeout 不能为负数。")
 	}
 	if options.Bandwidth < 1 || options.Bandwidth > 200 {
 		return fail("BANDWIDTH_INVALID", "--bandwidth 必须在 1 到 200 之间。")
@@ -1892,7 +2345,10 @@ func normalizeListenOptions(command string, options *commandOptions) error {
 		return fail("DURATION_INVALID", "--wait-timeout 必须大于零。")
 	}
 	if options.Lines < 1 {
-		return fail("LOG_LINES_INVALID", "--lines 必须大于零。")
+		return fail("LOG_LINES_INVALID", "--lines 必须是 1 到 10000 的整数。")
+	}
+	if options.Lines > 10000 {
+		return fail("LOG_LINES_INVALID", "--lines 必须是 1 到 10000 的整数。")
 	}
 	return nil
 }

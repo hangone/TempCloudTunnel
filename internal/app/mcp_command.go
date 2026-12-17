@@ -37,13 +37,13 @@ func runMCPCommand(args []string, stdout, stderr io.Writer) int {
 		if name != "--print-config" {
 			return renderFailure(stdout, "mcp", fail("ARGUMENT_INVALID", "未知 mcp 参数：%s。", argument), global.Text)
 		}
-		if hasValue && strings.TrimSpace(value) == "" || !hasValue && len(args) == 0 {
-			return renderFailure(stdout, "mcp", fail("ARGUMENT_INVALID", "--print-config 需要客户端名称，可选 codex、claude、claude-code、cursor、vscode。"), global.Text)
+		if !hasValue && len(args) > 0 {
+			value, args = args[0], args[1:]
+		}
+		if strings.TrimSpace(value) == "" {
+			return renderFailure(stdout, "mcp", fail("ARGUMENT_INVALID", "--print-config 需要客户端名称，可选 codex、claude、claude-desktop、claude_desktop、claude-code、cursor、vscode、vs-code。"), global.Text)
 		}
 		client = value
-		if !hasValue {
-			client, args = args[0], args[1:]
-		}
 	}
 	if client != "" {
 		launch, err := mcpConfigStructured(client, global)
@@ -118,10 +118,10 @@ func buildMCPServer(global commandOptions) *mcp.Server {
 		Version:               version,
 		RequireInitialization: true,
 		Instructions: `tct 管理腾讯云抢占式 CVM 和本机 SOCKS5 代理。
-可用工具：quickstart、plan、up、status、check、exec、logs、doctor、regions、list、down。
+可用工具：quickstart、plan、up、status、check、exec、logs、doctor、regions、list、stop、restart、terminate、reap、down。
 完整操作手册读取 tct://skill 资源，也可以运行 tct guide skill 安装到客户端。
 标准流程：先调用 quickstart 查看步骤，再按需调用 plan 选择机型，调用 up 创建实例，调用 check 验证，任务结束后调用 down。
-建议每次 up 设置 ttl 参数，不传 ttl 时实例不会自动过期。失败后读取错误码，按错误码决定重试或停止。`,
+建议每次 up 设置 ttl 参数，不传 ttl 时实例不会自动过期。down 和 terminate 需要 confirmed=true。失败后读取错误码，按错误码决定重试或停止。`,
 		Tools:     mcpTools(global),
 		Resources: mcpResources(global),
 		Prompts:   mcpPrompts(),
@@ -129,34 +129,53 @@ func buildMCPServer(global commandOptions) *mcp.Server {
 }
 
 type mcpToolArgs struct {
-	Region       string   `json:"region,omitempty"`
-	Zone         string   `json:"zone,omitempty"`
-	InstanceType string   `json:"instance_type,omitempty"`
-	ImageID      string   `json:"image_id,omitempty"`
-	MaxHourly    *float64 `json:"max_hourly,omitempty"`
-	TTL          string   `json:"ttl,omitempty"`
-	Bandwidth    *int     `json:"bandwidth,omitempty"`
-	Name         string   `json:"name,omitempty"`
-	ListenHost   string   `json:"listen_host,omitempty"`
-	ListenPort   *int     `json:"listen_port,omitempty"`
-	NoProxy      bool     `json:"no_proxy,omitempty"`
-	WaitTimeout  string   `json:"wait_timeout,omitempty"`
-	Command      string   `json:"command,omitempty"`
-	Timeout      string   `json:"timeout,omitempty"`
-	URL          string   `json:"url,omitempty"`
-	Lines        *int     `json:"lines,omitempty"`
-	Confirmed    bool     `json:"confirmed,omitempty"`
-	Apply        bool     `json:"apply,omitempty"`
+	Region           string   `json:"region,omitempty"`
+	Zone             string   `json:"zone,omitempty"`
+	InstanceType     string   `json:"instance_type,omitempty"`
+	ImageID          string   `json:"image_id,omitempty"`
+	MaxHourly        *float64 `json:"max_hourly,omitempty"`
+	TTL              string   `json:"ttl,omitempty"`
+	Bandwidth        *int     `json:"bandwidth,omitempty"`
+	Name             string   `json:"name,omitempty"`
+	ListenHost       string   `json:"listen_host,omitempty"`
+	ListenPort       *int     `json:"listen_port,omitempty"`
+	NoProxy          bool     `json:"no_proxy,omitempty"`
+	WaitTimeout      string   `json:"wait_timeout,omitempty"`
+	SSHSource        string   `json:"ssh_source,omitempty"`
+	SecurityGroupID  string   `json:"security_group_id,omitempty"`
+	SSHUser          string   `json:"ssh_user,omitempty"`
+	SSHPort          *int     `json:"ssh_port,omitempty"`
+	SSHBindAddress   string   `json:"ssh_bind_address,omitempty"`
+	AcceptNewHostKey *bool    `json:"accept_new_host_key,omitempty"`
+	DryRun           bool     `json:"dry_run,omitempty"`
+	InstanceID       string   `json:"instance_id,omitempty"`
+	Command          string   `json:"command,omitempty"`
+	Timeout          string   `json:"timeout,omitempty"`
+	URL              string   `json:"url,omitempty"`
+	Lines            *int     `json:"lines,omitempty"`
+	Confirmed        bool     `json:"confirmed,omitempty"`
+	Apply            bool     `json:"apply,omitempty"`
 }
 
-func decodeMCPArgs(raw json.RawMessage) (mcpToolArgs, error) {
+func decodeMCPArgs(raw json.RawMessage, properties map[string]any) (mcpToolArgs, error) {
 	var args mcpToolArgs
-	if len(raw) == 0 {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
 		return args, nil
 	}
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&args); err != nil {
+	if bytes.Equal(trimmed, []byte("null")) {
+		return args, fail("ARGUMENT_INVALID", "参数必须是 JSON 对象。")
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &fields); err != nil {
+		return args, fail("ARGUMENT_INVALID", "参数 JSON 无效：%v", err)
+	}
+	for field := range fields {
+		if _, ok := properties[field]; !ok {
+			return args, fail("ARGUMENT_INVALID", "请移除当前工具的多余参数 %q。", field)
+		}
+	}
+	if err := json.Unmarshal(trimmed, &args); err != nil {
 		return args, fail("ARGUMENT_INVALID", "参数 JSON 无效：%v", err)
 	}
 	return args, nil
@@ -175,13 +194,9 @@ func mcpOptions(global commandOptions) (commandOptions, error) {
 	return options, nil
 }
 
-func callMCPTool(ctx context.Context, global commandOptions, name string, raw json.RawMessage) (any, error) {
-	args, err := decodeMCPArgs(raw)
-	if err != nil {
-		return nil, err
-	}
-	if name == "down" && !args.Confirmed {
-		return nil, fail("CONFIRMATION_REQUIRED", "调用 down 需要 confirmed=true。")
+func callMCPTool(ctx context.Context, global commandOptions, name string, args mcpToolArgs) (any, error) {
+	if (name == "down" || name == "terminate") && !args.Confirmed {
+		return nil, fail("CONFIRMATION_REQUIRED", "调用 %s 需要 confirmed=true。", name)
 	}
 	if name == "exec" && strings.TrimSpace(args.Command) == "" {
 		return nil, fail("ARGUMENT_INVALID", "command 不能为空。")
@@ -211,8 +226,8 @@ func executeMCPTool(ctx context.Context, command string, options commandOptions)
 func mcpResult(data any, err error) (mcp.ToolResult, error) {
 	result := mcp.ToolResult{IsError: err != nil}
 	if err != nil {
-		appErr, ok := err.(*Error)
-		if !ok {
+		var appErr *Error
+		if !errors.As(err, &appErr) {
 			appErr = fail("INTERNAL_ERROR", "%v", err)
 		}
 		var remoteErr *remoteCommandError
@@ -229,9 +244,8 @@ func mcpResult(data any, err error) (mcp.ToolResult, error) {
 		}
 		payload["error"] = detail
 		data = payload
-	} else {
-		result.StructuredContent = data
 	}
+	result.StructuredContent = data
 	text, marshalErr := mcpJSON(data, nil)
 	if marshalErr != nil {
 		return mcp.ToolResult{}, marshalErr
@@ -261,6 +275,20 @@ func (args mcpToolArgs) apply(name string, options *commandOptions) error {
 		options.Name = defaultIfEmpty(args.Name, options.Name)
 		options.ListenHost = defaultIfEmpty(args.ListenHost, options.ListenHost)
 		options.NoProxy = args.NoProxy
+		options.SSHSource = defaultIfEmpty(args.SSHSource, options.SSHSource)
+		options.SecurityGroupID = defaultIfEmpty(args.SecurityGroupID, options.SecurityGroupID)
+		options.SSHUser = defaultIfEmpty(args.SSHUser, options.SSHUser)
+		options.SSHBindAddress = defaultIfEmpty(args.SSHBindAddress, options.SSHBindAddress)
+		options.DryRun = args.DryRun
+		if args.SSHPort != nil {
+			options.SSHPort = *args.SSHPort
+			if options.SSHPort < 1 || options.SSHPort > 65535 {
+				return fail("SSH_PORT_INVALID", "ssh_port 必须在 1 到 65535 之间。")
+			}
+		}
+		if args.AcceptNewHostKey != nil {
+			options.AcceptNewHostKey = *args.AcceptNewHostKey
+		}
 		if args.Bandwidth != nil {
 			options.Bandwidth = *args.Bandwidth
 		}
@@ -289,10 +317,10 @@ func (args mcpToolArgs) apply(name string, options *commandOptions) error {
 		return normalizeListenOptions(name, options)
 	case "exec":
 		options.RemoteCommand = args.Command
-		return applyMCPDuration(args.Timeout, &options.ExecTimeout)
+		return applyMCPTimeout(args.Timeout, &options.ExecTimeout)
 	case "check":
 		options.CheckURL = defaultIfEmpty(strings.TrimSpace(args.URL), options.CheckURL)
-		return applyMCPDuration(args.Timeout, &options.CheckTimeout)
+		return applyMCPTimeout(args.Timeout, &options.CheckTimeout)
 	case "logs":
 		if args.Lines != nil {
 			options.Lines = *args.Lines
@@ -300,6 +328,29 @@ func (args mcpToolArgs) apply(name string, options *commandOptions) error {
 		if options.Lines < 1 || options.Lines > 10000 {
 			return fail("LOG_LINES_INVALID", "lines 必须在 1 到 10000 之间。")
 		}
+	case "stop":
+		return nil
+	case "restart":
+		options.ListenHost = defaultIfEmpty(args.ListenHost, options.ListenHost)
+		options.SSHBindAddress = defaultIfEmpty(args.SSHBindAddress, options.SSHBindAddress)
+		if args.ListenPort != nil {
+			options.ListenPort = *args.ListenPort
+			if options.ListenPort < 1 || options.ListenPort > 65535 {
+				return fail("LISTEN_PORT_INVALID", "listen_port 必须在 1 到 65535 之间。")
+			}
+		}
+		return normalizeListenOptions("restart", options)
+	case "terminate":
+		options.Region = defaultIfEmpty(args.Region, options.Region)
+		options.InstanceID = args.InstanceID
+		options.Confirm = args.Confirmed
+		if options.Region == "" || options.InstanceID == "" {
+			return fail("ARGUMENT_INVALID", "terminate 需要 region 和 instance_id。")
+		}
+		return nil
+	case "reap":
+		options.ReapDryRun = args.DryRun
+		return nil
 	}
 	return nil
 }
@@ -318,14 +369,18 @@ func mcpTools(global commandOptions) []mcp.Tool {
 		return map[string]any{"type": "integer", "description": description, "minimum": 1, "maximum": maximum}
 	}
 	tool := func(name, title, description string, annotations, properties map[string]any, required ...string) mcp.Tool {
-		schema := map[string]any{"type": "object", "properties": properties}
+		schema := map[string]any{"type": "object", "properties": properties, "additionalProperties": false}
 		if len(required) > 0 {
 			schema["required"] = required
 		}
 		return mcp.Tool{
 			Name: name, Title: title, Description: description, InputSchema: schema, Annotations: annotations,
 			Handler: func(ctx context.Context, raw json.RawMessage) (mcp.ToolResult, error) {
-				return mcpResult(callMCPTool(ctx, global, name, raw))
+				args, err := decodeMCPArgs(raw, properties)
+				if err != nil {
+					return mcpResult(nil, err)
+				}
+				return mcpResult(callMCPTool(ctx, global, name, args))
 			},
 		}
 	}
@@ -349,18 +404,25 @@ func mcpTools(global commandOptions) []mcp.Tool {
 		tool("up", "创建实例并启动 SOCKS5",
 			"复用或创建抢占式实例，建立 SSH 隧道并启动本机 SOCKS5。返回实例 ID、SOCKS URL 和到期时间。",
 			creates, map[string]any{
-				"region":        text("只扫描一个地域"),
-				"zone":          text("指定可用区，需要 region"),
-				"instance_type": text("指定 CVM 机型"),
-				"image_id":      text("使用指定镜像，需要 region"),
-				"max_hourly":    price,
-				"ttl":           text("实例存活时间，例如 2h。不传时使用配置文件中的 ttl"),
-				"bandwidth":     integer("公网出带宽 Mbps，默认 10", 200),
-				"name":          text("实例名称标签"),
-				"listen_host":   text("SOCKS5 监听地址，默认 127.0.0.1"),
-				"listen_port":   integer("SOCKS5 监听端口，默认 1080", 65535),
-				"no_proxy":      boolean("创建实例但不启动本地 SOCKS5"),
-				"wait_timeout":  text("等待实例和代理就绪的时间，例如 12m"),
+				"region":              text("只扫描一个地域"),
+				"zone":                text("指定可用区，需要 region"),
+				"instance_type":       text("指定 CVM 机型"),
+				"image_id":            text("使用指定镜像，需要 region"),
+				"max_hourly":          price,
+				"ttl":                 text("实例存活时间，例如 2h。不传时使用配置文件中的 ttl"),
+				"bandwidth":           integer("公网出带宽 Mbps，默认 10", 200),
+				"name":                text("实例名称标签"),
+				"listen_host":         text("SOCKS5 监听地址，默认 127.0.0.1"),
+				"listen_port":         integer("SOCKS5 监听端口，默认 1080", 65535),
+				"no_proxy":            boolean("创建实例但不启动本地 SOCKS5"),
+				"wait_timeout":        text("等待实例和代理就绪的时间，例如 12m"),
+				"ssh_source":          text("安全组 SSH 来源，默认 0.0.0.0/0 全开放，支持 auto、IPv4 或 CIDR"),
+				"security_group_id":   text("复用已有安全组，需要同时提供 region"),
+				"ssh_user":            text("SSH 用户名，默认 ubuntu"),
+				"ssh_port":            integer("SSH 端口，默认 22；非 22 端口需要同时指定 image_id 和 region", 65535),
+				"ssh_bind_address":    text("连接 SSH 使用的本机 IPv4"),
+				"accept_new_host_key": boolean("首次连接时记录 SSH 主机键，默认 true"),
+				"dry_run":             boolean("只选择候选机型，不创建资源"),
 			}),
 		tool("status", "查看实例和代理状态",
 			"合并本地状态、代理进程和腾讯云实例状态，返回 active、SOCKS URL、TTL 和 watchdog。", readOnly, map[string]any{}),
@@ -382,6 +444,24 @@ func mcpTools(global commandOptions) []mcp.Tool {
 		tool("regions", "列出可访问地域", "列出当前凭据可访问的腾讯云地域。", readOnly, map[string]any{}),
 		tool("list", "列出托管实例", "合并状态文件与腾讯云 ManagedBy=tct 标签实例。", readOnly,
 			map[string]any{"region": text("只查询一个地域")}),
+		tool("stop", "停止本地 SOCKS5 代理", "停止本地代理进程，保留云实例和状态文件。",
+			map[string]any{"readOnlyHint": false}, map[string]any{}),
+		tool("restart", "重启本地 SOCKS5 代理", "使用状态文件中的实例重新启动 SOCKS5 代理，可调整监听地址和端口。",
+			map[string]any{"readOnlyHint": false}, map[string]any{
+				"listen_host":      text("SOCKS5 监听地址，默认 127.0.0.1"),
+				"listen_port":      integer("SOCKS5 监听端口，默认 1080", 65535),
+				"ssh_bind_address": text("连接 SSH 使用的本机 IPv4"),
+			}),
+		tool("terminate", "终止指定实例", "终止带 ManagedBy=tct 标签的腾讯云实例。调用必须传 confirmed=true。",
+			map[string]any{"destructiveHint": true}, map[string]any{
+				"region":      text("实例所在地域，例如 ap-guangzhou"),
+				"instance_id": text("腾讯云实例 ID，例如 ins-xxxx"),
+				"confirmed":   boolean("确认终止云资源"),
+			}, "region", "instance_id", "confirmed"),
+		tool("reap", "清理超过 TTL 的实例", "检查状态文件中的到期时间，终止过期实例并停止代理；dry_run=true 时只报告。",
+			map[string]any{"destructiveHint": true}, map[string]any{
+				"dry_run": boolean("只报告过期实例，不执行终止"),
+			}),
 	}
 }
 
@@ -403,7 +483,7 @@ func mcpResources(global commandOptions) []mcp.Resource {
 		}
 	}
 	status := func(ctx context.Context) (string, error) {
-		return mcpJSON(callMCPTool(ctx, global, "status", nil))
+		return mcpJSON(callMCPTool(ctx, global, "status", mcpToolArgs{}))
 	}
 	state := func(context.Context) (string, error) {
 		filePaths, err := resolvePaths(global.StateDir)
@@ -441,11 +521,11 @@ func mcpPrompts() []mcp.Prompt {
 				ttl := defaultIfEmpty(args["ttl"], "2h")
 				text := fmt.Sprintf(`使用 tct 开通一个低价的腾讯云代理。
 
-1. 调用 plan 工具，参数 max_hourly=%s，读取 data.recommended。
+1. 调用 plan 工具，参数 max_hourly=%s，读取返回结果中的 recommended。
 2. 调用 up 工具，参数 max_hourly=%s、ttl=%s。
 3. 确认返回的 socks_url 和 expires_at。
-4. 用 exec 工具执行 uname -a 验证连接。
-5. 告诉用户 SOCKS URL、实例 ID、地域和到期时间。
+4. 调用 check 工具，确认 status_code 为 2xx 且 exit_ip 包含有效的出口 IP。验证失败时报告错误。
+5. 告诉用户 SOCKS URL、出口 IP 验证结果、实例 ID、地域和到期时间。
 6. 任务结束时调用 down，参数 confirmed=true。`, budget, budget, ttl)
 				return []mcp.Content{{Type: "text", Text: text}}, nil
 			},
@@ -462,7 +542,7 @@ func mcpPrompts() []mcp.Prompt {
 3. 调用 doctor 工具检查凭据、状态目录和端口。
 4. 需要恢复代理时调用 up 工具，复用现有实例并重启 SOCKS5。
 5. 需要销毁资源时调用 down 工具，参数 confirmed=true。
-6. 需要只停本地代理时让用户运行 tct stop，需要重建实例时让用户运行 tct down 后再运行 tct up。
+6. 需要只停本地代理时调用 stop 工具，需要恢复代理时调用 restart 工具，需要重建实例时调用 down 后再调用 up。
 7. 汇总实例 ID、地域、SOCKS URL、错误码和下一步命令。`
 				return []mcp.Content{{Type: "text", Text: text}}, nil
 			},
@@ -516,7 +596,7 @@ func mcpConfigStructured(client string, global commandOptions) (map[string]any, 
 }
 `, section, transport, command, encoded)
 	default:
-		return nil, fail("MCP_CLIENT_UNKNOWN", "未知客户端：%s。可用 codex、claude、claude-code、cursor、vscode。", client)
+		return nil, fail("MCP_CLIENT_UNKNOWN", "未知客户端：%s。可用 codex、claude、claude-desktop、claude_desktop、claude-code、cursor、vscode、vs-code。", client)
 	}
 	return map[string]any{
 		"client":            name,
@@ -536,7 +616,9 @@ func mcpLaunchCommand(global commandOptions) (string, []string) {
 		if strings.TrimSpace(value) == "" {
 			return
 		}
-		if absolute, absErr := filepath.Abs(value); absErr == nil {
+		if expanded, expandErr := expandPath(strings.TrimSpace(value)); expandErr == nil {
+			value = expanded
+		} else if absolute, absErr := filepath.Abs(value); absErr == nil {
 			value = absolute
 		}
 		args = append(args, flag, value)
@@ -557,6 +639,21 @@ func applyMCPDuration(value string, target *time.Duration) error {
 	}
 	if duration <= 0 {
 		return fail("DURATION_INVALID", "时间必须大于零：%s", value)
+	}
+	*target = duration
+	return nil
+}
+
+func applyMCPTimeout(value string, target *time.Duration) error {
+	if value == "" {
+		return nil
+	}
+	duration, err := time.ParseDuration(value)
+	if err != nil {
+		return fail("DURATION_INVALID", "时间格式无效：%s。使用 30s、5m、2h。", value)
+	}
+	if duration < 0 {
+		return fail("DURATION_INVALID", "时间不能为负数：%s", value)
 	}
 	*target = duration
 	return nil

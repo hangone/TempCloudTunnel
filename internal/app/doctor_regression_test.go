@@ -403,7 +403,7 @@ func (resource *stubDescribeResource) WaitForTerminated(context.Context, string,
 	return errors.New("未实现")
 }
 
-func (resource *stubDescribeResource) CreateSecurityGroup(context.Context, string, string, string, int) (string, error) {
+func (resource *stubDescribeResource) CreateSecurityGroup(context.Context, string, string, string, int, string) (string, error) {
 	return "", errors.New("未实现")
 }
 
@@ -547,5 +547,55 @@ func TestHelpAcceptsOutputFlags(t *testing.T) {
 		if !strings.Contains(stdout.String(), test.expected) {
 			t.Fatalf("%v 输出 = %s", test.arguments, stdout.String())
 		}
+	}
+}
+
+func TestDoctorProxyStatusStates(t *testing.T) {
+	isolationEnv(t)
+	stateDir := t.TempDir()
+	t.Setenv("TCT_STATE_DIR", stateDir)
+	if err := ensureStateDir(stateDir); err != nil {
+		t.Fatal(err)
+	}
+	filePaths, err := resolvePaths(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		state       string
+		lastError   string
+		ok          bool
+		wantWarning bool
+	}{
+		{state: "failed", lastError: "SSH 连接超时", ok: false},
+		{state: "stale", ok: false},
+		{state: "unknown", ok: false},
+		{state: "stopped", ok: true, wantWarning: true},
+	}
+	for _, test := range tests {
+		t.Run(test.state, func(t *testing.T) {
+			if err := saveProxyState(filePaths.ProxyStatus, proxyState{State: test.state, LastError: test.lastError}); err != nil {
+				t.Fatal(err)
+			}
+			data, code := runDoctorJSON(t)
+			if code != 0 {
+				t.Fatalf("doctor 退出码 = %d", code)
+			}
+			check := findDoctorCheck(t, data, "proxy_status")
+			if got := boolValue(check["ok"]); got != test.ok {
+				t.Fatalf("proxy_status.ok = %v，检查项 %#v", got, check)
+			}
+			if test.wantWarning && check["warning"] == nil {
+				t.Fatalf("缺少 warning：%#v", check)
+			}
+			if !test.ok {
+				if check["error"] == nil {
+					t.Fatalf("缺少 error：%#v", check)
+				}
+				if test.lastError != "" && check["error"] != test.lastError {
+					t.Fatalf("error = %v，期望 %s", check["error"], test.lastError)
+				}
+			}
+		})
 	}
 }

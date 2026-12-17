@@ -26,6 +26,8 @@ func TestShouldUseText(t *testing.T) {
 		{"json tty", commandOptions{OutputMode: "json"}, true, false},
 		{"text flag", commandOptions{Text: true, OutputMode: "json"}, false, true},
 		{"json flag", commandOptions{JSON: true, OutputMode: "text"}, true, false},
+		{"stream pipe", commandOptions{Stream: true}, false, true},
+		{"stream json", commandOptions{Stream: true, JSON: true}, false, true},
 	}
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {

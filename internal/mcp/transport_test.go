@@ -210,6 +210,67 @@ func TestInvalidJSONRPCVersion(t *testing.T) {
 	}
 }
 
+func TestLineInputNonObjectJSONReturnsInvalidRequest(t *testing.T) {
+	input := "null\n42\n\"str\"\n[]\ntrue\n"
+	responses := run(t, testServer(), input)
+	if len(responses) != 5 {
+		t.Fatalf("期望 5 条错误响应，得到 %d 条", len(responses))
+	}
+	for _, response := range responses {
+		if response.Error == nil || response.Error.Code != codeInvalidRequest {
+			t.Fatalf("非对象 JSON 应返回 -32600: %+v", response)
+		}
+		if string(response.ID) != "null" {
+			t.Fatalf("非对象 JSON 错误响应 ID 应为 null，得到 %s", response.ID)
+		}
+	}
+}
+
+func TestBatchJSONArrayReturnsInvalidRequest(t *testing.T) {
+	payload := `[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","id":2,"method":"ping"}]`
+	responses := run(t, testServer(), payload+"\n")
+	if len(responses) != 1 {
+		t.Fatalf("batch 数组应返回 1 条错误响应，得到 %d 条", len(responses))
+	}
+	if responses[0].Error == nil || responses[0].Error.Code != codeInvalidRequest {
+		t.Fatalf("batch 数组应返回 -32600: %+v", responses[0])
+	}
+	if string(responses[0].ID) != "null" {
+		t.Fatalf("batch 错误响应 ID 应为 null，得到 %s", responses[0].ID)
+	}
+}
+
+func TestHeaderModeNonObjectBodyReturnsInvalidRequest(t *testing.T) {
+	payload := `null`
+	input := "Content-Length: " + strconv.Itoa(len(payload)) + "\r\n\r\n" + payload
+	responses := run(t, testServer(), input)
+	if len(responses) != 1 {
+		t.Fatalf("Content-Length 非对象正文应返回 1 条错误响应，得到 %d 条", len(responses))
+	}
+	if responses[0].Error == nil || responses[0].Error.Code != codeInvalidRequest {
+		t.Fatalf("Content-Length 非对象正文应返回 -32600: %+v", responses[0])
+	}
+}
+
+func TestHeaderModeEmptyBodyReturnsInvalidRequest(t *testing.T) {
+	second := `{"jsonrpc":"2.0","id":2,"method":"ping"}`
+	input := "Content-Length: 0\r\n\r\n" +
+		"Content-Length: " + strconv.Itoa(len(second)) + "\r\n\r\n" + second
+	responses := run(t, testServer(), input)
+	if len(responses) != 2 {
+		t.Fatalf("Content-Length 0 应返回 1 条错误响应并继续处理后续请求，得到 %d 条", len(responses))
+	}
+	if responses[0].Error == nil || responses[0].Error.Code != codeInvalidRequest {
+		t.Fatalf("Content-Length 0 应返回 -32600: %+v", responses[0])
+	}
+	if string(responses[0].ID) != "null" {
+		t.Fatalf("空正文错误响应 ID 应为 null，得到 %s", responses[0].ID)
+	}
+	if string(responses[1].Result) != "{}" {
+		t.Fatalf("空正文之后的请求未被处理: %s", responses[1].Result)
+	}
+}
+
 func TestNotificationWithInvalidJSONRPCIsSilent(t *testing.T) {
 	responses := run(t, testServer(), `{"jsonrpc":"1.0","method":"ping"}`+"\n"+lineRequest(2, "ping", ""))
 	if len(responses) != 1 {

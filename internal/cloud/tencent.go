@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/tencentcloud/tencentcloud-sdk-go/tencentcloud/common"
@@ -17,43 +19,114 @@ import (
 )
 
 const (
-	imagePageSize          = 100
-	instanceReadyTimeout   = 5 * time.Minute
-	resourceCleanupTimeout = 2 * time.Minute
-	runIDTagKey            = "TCTRunID"
-	networkRetryCount      = 3
+	imagePageSize            = 100
+	instancePageSize         = 100
+	maxImagePages            = 100
+	maxInstancePages         = 100
+	instanceReadyTimeout     = 5 * time.Minute
+	instanceNotFoundGrace    = 60 * time.Second
+	resourceCleanupTimeout   = 2 * time.Minute
+	runIDTagKey              = "TCTRunID"
+	networkRetryCount        = 3
+	rateLimitExceededRetries = 3
 )
 
 type TencentClient struct {
-	credential *common.Credential
+	credential  *common.Credential
+	mu          sync.Mutex
+	cvmClients  map[string]*cvm.Client
+	vpcClients  map[string]*vpc.Client
+	cvmEndpoint string
+	vpcEndpoint string
+	httpScheme  string
 }
 
 func NewTencentClient(credentials Credentials) (*TencentClient, error) {
-	if strings.TrimSpace(credentials.SecretID) == "" || strings.TrimSpace(credentials.SecretKey) == "" {
+	secretID := strings.TrimSpace(credentials.SecretID)
+	secretKey := strings.TrimSpace(credentials.SecretKey)
+	token := strings.TrimSpace(credentials.Token)
+	if secretID == "" || secretKey == "" {
 		return nil, fmt.Errorf("腾讯云 SecretId 和 SecretKey 必须同时提供")
 	}
+	credential := common.NewCredential(secretID, secretKey)
+	if token != "" {
+		credential = common.NewTokenCredential(secretID, secretKey, token)
+	}
 	return &TencentClient{
-		credential: common.NewCredential(credentials.SecretID, credentials.SecretKey),
+		credential: credential,
+		cvmClients: make(map[string]*cvm.Client),
+		vpcClients: make(map[string]*vpc.Client),
 	}, nil
 }
 
-func (client *TencentClient) cvm(region string) (*cvm.Client, error) {
+func newCVMProfile() *profile.ClientProfile {
 	httpProfile := profile.NewHttpProfile()
 	httpProfile.Endpoint = "cvm.tencentcloudapi.com"
 	clientProfile := profile.NewClientProfile()
 	clientProfile.HttpProfile = httpProfile
 	clientProfile.Language = "zh-CN"
 	clientProfile.NetworkFailureMaxRetries = networkRetryCount
-	return cvm.NewClient(client.credential, region, clientProfile)
+	clientProfile.RateLimitExceededMaxRetries = rateLimitExceededRetries
+	return clientProfile
 }
 
-func (client *TencentClient) vpc(region string) (*vpc.Client, error) {
+func newVPCProfile() *profile.ClientProfile {
 	httpProfile := profile.NewHttpProfile()
 	httpProfile.Endpoint = "vpc.tencentcloudapi.com"
 	clientProfile := profile.NewClientProfile()
 	clientProfile.HttpProfile = httpProfile
 	clientProfile.Language = "zh-CN"
-	return vpc.NewClient(client.credential, region, clientProfile)
+	clientProfile.NetworkFailureMaxRetries = networkRetryCount
+	clientProfile.RateLimitExceededMaxRetries = rateLimitExceededRetries
+	return clientProfile
+}
+
+func (client *TencentClient) cvm(region string) (*cvm.Client, error) {
+	client.mu.Lock()
+	defer client.mu.Unlock()
+	if existing := client.cvmClients[region]; existing != nil {
+		return existing, nil
+	}
+	clientProfile := newCVMProfile()
+	if client.cvmEndpoint != "" {
+		clientProfile.HttpProfile.Endpoint = client.cvmEndpoint
+	}
+	if client.httpScheme != "" {
+		clientProfile.HttpProfile.Scheme = client.httpScheme
+	}
+	cvmClient, err := cvm.NewClient(client.credential, region, clientProfile)
+	if err != nil {
+		return nil, err
+	}
+	if client.cvmClients == nil {
+		client.cvmClients = make(map[string]*cvm.Client)
+	}
+	client.cvmClients[region] = cvmClient
+	return cvmClient, nil
+}
+
+func (client *TencentClient) vpc(region string) (*vpc.Client, error) {
+	client.mu.Lock()
+	defer client.mu.Unlock()
+	if existing := client.vpcClients[region]; existing != nil {
+		return existing, nil
+	}
+	clientProfile := newVPCProfile()
+	if client.vpcEndpoint != "" {
+		clientProfile.HttpProfile.Endpoint = client.vpcEndpoint
+	}
+	if client.httpScheme != "" {
+		clientProfile.HttpProfile.Scheme = client.httpScheme
+	}
+	vpcClient, err := vpc.NewClient(client.credential, region, clientProfile)
+	if err != nil {
+		return nil, err
+	}
+	if client.vpcClients == nil {
+		client.vpcClients = make(map[string]*vpc.Client)
+	}
+	client.vpcClients[region] = vpcClient
+	return vpcClient, nil
 }
 
 func (client *TencentClient) Regions(ctx context.Context) ([]string, error) {
@@ -64,6 +137,9 @@ func (client *TencentClient) Regions(ctx context.Context) ([]string, error) {
 	response, err := cvmClient.DescribeRegionsWithContext(ctx, cvm.NewDescribeRegionsRequest())
 	if err != nil {
 		return nil, err
+	}
+	if response == nil || response.Response == nil {
+		return nil, fmt.Errorf("腾讯云地域查询返回空响应")
 	}
 	regions := make([]string, 0, len(response.Response.RegionSet))
 	for _, item := range response.Response.RegionSet {
@@ -88,14 +164,29 @@ func (client *TencentClient) ScanRegion(ctx context.Context, region string, opti
 		return nil, err
 	}
 	request := cvm.NewDescribeZoneInstanceConfigInfosRequest()
-	filter := cvm.Filter{
+	filters := []*cvm.Filter{{
 		Name:   common.StringPtr("instance-charge-type"),
 		Values: common.StringPtrs([]string{SpotChargeType}),
+	}}
+	if options.Zone != "" {
+		filters = append(filters, &cvm.Filter{
+			Name:   common.StringPtr("zone"),
+			Values: common.StringPtrs([]string{options.Zone}),
+		})
 	}
-	request.Filters = []*cvm.Filter{&filter}
+	if options.InstanceType != "" {
+		filters = append(filters, &cvm.Filter{
+			Name:   common.StringPtr("instance-type"),
+			Values: common.StringPtrs([]string{options.InstanceType}),
+		})
+	}
+	request.Filters = filters
 	response, err := cvmClient.DescribeZoneInstanceConfigInfosWithContext(ctx, request)
 	if err != nil {
 		return nil, err
+	}
+	if response == nil || response.Response == nil {
+		return nil, fmt.Errorf("腾讯云机型配置查询返回空响应")
 	}
 
 	return regionCandidates(region, options, response.Response.InstanceTypeQuotaSet, func(instanceType, arch string) (ImageCandidate, error) {
@@ -110,6 +201,7 @@ func regionCandidates(region string, options ScanOptions, items []*cvm.InstanceT
 	var candidates []Candidate
 	type imageKey struct{ instanceType, arch string }
 	imageCache := make(map[imageKey]ImageCandidate)
+	imageFailureCache := make(map[imageKey]error)
 	imageFailures := map[string]error{}
 	for _, item := range items {
 		if !isSellableSpot(item) {
@@ -123,27 +215,47 @@ func regionCandidates(region string, options ScanOptions, items []*cvm.InstanceT
 		if options.InstanceType != "" && instanceType != options.InstanceType {
 			continue
 		}
-		if item.Price == nil || value(item.Price.ChargeUnit) != "HOUR" {
+		if item.Price == nil {
+			continue
+		}
+		chargeUnit := value(item.Price.ChargeUnit)
+		if chargeUnit != "" && chargeUnit != "HOUR" {
 			continue
 		}
 		hourly := value(item.Price.UnitPriceDiscount)
+		if hourly <= 0 {
+			hourly = value(item.Price.UnitPrice)
+		}
 		if hourly <= 0 || options.MaxHourly > 0 && hourly > options.MaxHourly {
 			continue
 		}
 
 		arch := InferArch(value(item.CpuType))
 		key := imageKey{instanceType, arch}
+		if options.ImageID == "" && arch == "" {
+			imageFailures[instanceType] = fmt.Errorf("无法推断机型 %s 的 CPU 架构，请使用 --image-id 指定镜像", instanceType)
+			continue
+		}
+		if failure, failed := imageFailureCache[key]; failed {
+			imageFailures[instanceType] = failure
+			continue
+		}
 		image, cached := imageCache[key]
 		if !cached {
 			var err error
 			image, err = lookup(instanceType, arch)
 			if err != nil {
+				imageFailureCache[key] = err
 				imageFailures[instanceType] = err
 				continue
 			}
 			imageCache[key] = image
 		}
-		if options.ImageID != "" && !ImageCompatible(image, instanceType, arch) {
+		effectiveArch := NormalizeArch(arch)
+		if options.ImageID != "" && effectiveArch == "" {
+			effectiveArch = NormalizeArch(image.Architecture)
+		}
+		if !ImageCompatible(image, instanceType, effectiveArch) {
 			imageFailures[instanceType] = &ImageIncompatibleError{
 				ImageID: options.ImageID,
 				Reason:  fmt.Sprintf("镜像与机型 %s 不兼容", instanceType),
@@ -160,7 +272,7 @@ func regionCandidates(region string, options ScanOptions, items []*cvm.InstanceT
 			InstanceType: instanceType,
 			CPU:          value(item.Cpu),
 			MemoryGB:     value(item.Memory),
-			Arch:         arch,
+			Arch:         effectiveArch,
 			CPUKind:      value(item.CpuType),
 			ImageID:      image.ID,
 			ImageName:    image.Name,
@@ -199,11 +311,13 @@ func allImageIncompatible(failures map[string]error) bool {
 }
 
 func isSellableSpot(item *cvm.InstanceTypeQuotaItem) bool {
-	if item == nil || value(item.Status) != "SELL" || value(item.InstanceChargeType) != SpotChargeType {
+	if item == nil || value(item.InstanceChargeType) != SpotChargeType {
 		return false
 	}
-	_, stocked := StockOrder[value(item.StatusCategory)]
-	return stocked && value(item.Gpu) <= 0 && value(item.GpuCount) <= 0 && value(item.Fpga) <= 0
+	if !strings.EqualFold(value(item.Status), "SELL") || strings.EqualFold(value(item.StatusCategory), "WithoutStock") {
+		return false
+	}
+	return value(item.Gpu) <= 0 && value(item.GpuCount) <= 0 && value(item.Fpga) <= 0
 }
 
 func (client *TencentClient) describeImage(
@@ -218,6 +332,9 @@ func (client *TencentClient) describeImage(
 	response, err := cvmClient.DescribeImagesWithContext(ctx, request)
 	if err != nil {
 		return ImageCandidate{}, err
+	}
+	if response == nil || response.Response == nil {
+		return ImageCandidate{}, fmt.Errorf("腾讯云镜像查询返回空响应")
 	}
 	for _, item := range response.Response.ImageSet {
 		if item == nil || value(item.ImageId) != imageID {
@@ -244,6 +361,19 @@ func (client *TencentClient) pickImage(
 	instanceType string,
 	arch string,
 ) (ImageCandidate, error) {
+	arch = NormalizeArch(arch)
+	if arch == "" {
+		return ImageCandidate{}, fmt.Errorf("无法推断机型 %s 的 CPU 架构，请使用 --image-id 指定镜像", instanceType)
+	}
+	request := newUbuntuImageRequest(instanceType)
+	return pickImageWithFetcher(ctx, request, instanceType, arch, func(ctx context.Context, request *cvm.DescribeImagesRequest) (*cvm.DescribeImagesResponse, error) {
+		return cvmClient.DescribeImagesWithContext(ctx, request)
+	})
+}
+
+type imagePageFetcher func(context.Context, *cvm.DescribeImagesRequest) (*cvm.DescribeImagesResponse, error)
+
+func newUbuntuImageRequest(instanceType string) *cvm.DescribeImagesRequest {
 	imageType := cvm.Filter{
 		Name:   common.StringPtr("image-type"),
 		Values: common.StringPtrs([]string{"PUBLIC_IMAGE"}),
@@ -252,36 +382,57 @@ func (client *TencentClient) pickImage(
 		Name:   common.StringPtr("platform"),
 		Values: common.StringPtrs([]string{"Ubuntu"}),
 	}
-	arch = NormalizeArch(arch)
-	var collected []ImageCandidate
-	offset := uint64(0)
 	request := cvm.NewDescribeImagesRequest()
 	request.Filters = []*cvm.Filter{&imageType, &platform}
 	request.InstanceType = common.StringPtr(instanceType)
 	request.Limit = common.Uint64Ptr(imagePageSize)
+	return request
+}
+
+func pickImageWithFetcher(
+	ctx context.Context,
+	request *cvm.DescribeImagesRequest,
+	instanceType string,
+	arch string,
+	fetch imagePageFetcher,
+) (ImageCandidate, error) {
+	arch = NormalizeArch(arch)
+	if arch == "" {
+		return ImageCandidate{}, fmt.Errorf("无法推断机型 %s 的 CPU 架构，请使用 --image-id 指定镜像", instanceType)
+	}
+	var collected []ImageCandidate
 	seen := map[string]bool{}
-	for {
+	offset := uint64(0)
+	for page := 0; page < maxImagePages; page++ {
+		if err := ctx.Err(); err != nil {
+			return ImageCandidate{}, err
+		}
 		request.Offset = common.Uint64Ptr(offset)
-		response, err := cvmClient.DescribeImagesWithContext(ctx, request)
+		response, err := fetch(ctx, request)
 		if err != nil {
 			return ImageCandidate{}, err
 		}
-		added := 0
-		for _, item := range response.Response.ImageSet {
+		if response == nil || response.Response == nil {
+			return ImageCandidate{}, fmt.Errorf("腾讯云查询镜像返回空响应")
+		}
+		set := response.Response.ImageSet
+		for _, item := range set {
 			image := toImage(item)
 			if image.ID == "" || seen[image.ID] {
 				continue
 			}
 			seen[image.ID] = true
-			added++
-			if arch != "" && image.Architecture != "" && image.Architecture != arch {
+			if image.Architecture != arch {
 				continue
 			}
 			collected = append(collected, image)
 		}
-		total := uint64(value(response.Response.TotalCount))
-		offset += uint64(len(response.Response.ImageSet))
-		if len(response.Response.ImageSet) == 0 || added == 0 || offset >= total {
+		pageSize := len(set)
+		offset += uint64(pageSize)
+		if response.Response.TotalCount != nil && offset >= uint64(*response.Response.TotalCount) {
+			break
+		}
+		if pageSize == 0 || pageSize < imagePageSize {
 			break
 		}
 	}
@@ -320,40 +471,88 @@ func (client *TencentClient) DescribeInstance(ctx context.Context, region, insta
 		if isNotFoundError(err) {
 			return nil, ErrInstanceNotFound
 		}
+		if isResponseParseError(err) {
+			return nil, fmt.Errorf("无法确认实例 %s 的状态，解析响应失败：%w：%w", instanceID, ErrInstanceUnconfirmed, err)
+		}
 		return nil, err
+	}
+	return selectInstanceResponse(response, instanceID)
+}
+
+func selectInstanceResponse(response *cvm.DescribeInstancesResponse, instanceID string) (*RemoteInstance, error) {
+	if response == nil || response.Response == nil {
+		return nil, ErrInstanceUnconfirmed
+	}
+	if response.Response.TotalCount != nil && *response.Response.TotalCount == 0 {
+		return nil, ErrInstanceNotFound
 	}
 	return selectInstance(response.Response.InstanceSet, instanceID)
 }
 
 // selectInstance 从 DescribeInstances 的返回集合里取出目标实例。
-// 集合为空、条目为 nil 或没有匹配 instanceID 时返回 ErrInstanceUnconfirmed：
-// 这次响应没有给出该实例的状态，调用方不能把它当成实例已不存在。
+// 成功响应中没有匹配记录时返回 ErrInstanceNotFound。
 func selectInstance(set []*cvm.Instance, instanceID string) (*RemoteInstance, error) {
 	for _, item := range set {
-		if item == nil {
+		if item == nil || item.InstanceId == nil || *item.InstanceId != instanceID {
 			continue
 		}
-		if item.InstanceId == nil || *item.InstanceId != instanceID {
-			continue
-		}
-		instance := &RemoteInstance{
-			ID:    value(item.InstanceId),
-			State: value(item.InstanceState),
-			Name:  value(item.InstanceName),
-		}
-		instance.Tags = tagMap(item.Tags)
-		instance.RunID = instance.Tags["TCTRunID"]
-		instance.ManagedBy = instance.Tags["ManagedBy"]
-		if len(item.PublicIpAddresses) > 0 {
-			instance.IP = value(item.PublicIpAddresses[0])
-		}
-		return instance, nil
+		instance := toRemoteInstance(item)
+		return &instance, nil
 	}
-	return nil, ErrInstanceUnconfirmed
+	return nil, ErrInstanceNotFound
+}
+
+func toRemoteInstance(item *cvm.Instance) RemoteInstance {
+	if item == nil {
+		return RemoteInstance{}
+	}
+	instance := RemoteInstance{
+		ID:                    value(item.InstanceId),
+		State:                 value(item.InstanceState),
+		Name:                  value(item.InstanceName),
+		InstanceType:          value(item.InstanceType),
+		InstanceChargeType:    value(item.InstanceChargeType),
+		RestrictState:         value(item.RestrictState),
+		DisableApiTermination: value(item.DisableApiTermination),
+		LatestOperation:       value(item.LatestOperation),
+		LatestOperationState:  value(item.LatestOperationState),
+		SecurityGroupIds:      stringPtrValues(item.SecurityGroupIds),
+		IPv6Addresses:         stringPtrValues(item.IPv6Addresses),
+		Tags:                  tagMap(item.Tags),
+	}
+	if item.Placement != nil {
+		instance.Zone = value(item.Placement.Zone)
+	}
+	for _, address := range item.PublicIpAddresses {
+		if address != nil && *address != "" {
+			instance.IP = *address
+			break
+		}
+	}
+	instance.RunID = instance.Tags["TCTRunID"]
+	instance.ManagedBy = instance.Tags["ManagedBy"]
+	return instance
+}
+
+func stringPtrValues(inputs []*string) []string {
+	if len(inputs) == 0 {
+		return nil
+	}
+	values := make([]string, 0, len(inputs))
+	for _, input := range inputs {
+		if input == nil || *input == "" {
+			continue
+		}
+		values = append(values, *input)
+	}
+	if len(values) == 0 {
+		return nil
+	}
+	return values
 }
 
 // terminationConfirmed 判断一次查询结果能否证明实例已经终止。
-// 只有云 API 明确报告实例不存在，或返回的实例状态是 TERMINATED 才算终止成功；
+// 云 API 明确报告实例不存在，或返回的状态是 TERMINATED、LAUNCH_FAILED 时算终止成功；
 // ErrInstanceUnconfirmed、意外的 nil 实例和仍在运行的状态都返回 false。
 func terminationConfirmed(instance *RemoteInstance, err error) (bool, error) {
 	if err != nil {
@@ -365,7 +564,45 @@ func terminationConfirmed(instance *RemoteInstance, err error) (bool, error) {
 	if instance == nil {
 		return false, ErrInstanceUnconfirmed
 	}
-	return instance.State == "TERMINATED", nil
+	return instance.State == "TERMINATED" || instance.State == "LAUNCH_FAILED", nil
+}
+
+type instancePageFetcher func(context.Context, *cvm.DescribeInstancesRequest) (*cvm.DescribeInstancesResponse, error)
+
+func listInstancesPaged(
+	ctx context.Context,
+	request *cvm.DescribeInstancesRequest,
+	fetch instancePageFetcher,
+) ([]RemoteInstance, error) {
+	request.Limit = common.Int64Ptr(instancePageSize)
+	instances := make([]RemoteInstance, 0)
+	offset := int64(0)
+	for page := 0; page < maxInstancePages; page++ {
+		request.Offset = common.Int64Ptr(offset)
+		response, err := fetch(ctx, request)
+		if err != nil {
+			return nil, err
+		}
+		if response == nil || response.Response == nil {
+			return nil, ErrInstanceUnconfirmed
+		}
+		set := response.Response.InstanceSet
+		for _, item := range set {
+			if item == nil || item.InstanceId == nil || *item.InstanceId == "" {
+				continue
+			}
+			instances = append(instances, toRemoteInstance(item))
+		}
+		pageSize := int64(len(set))
+		offset += pageSize
+		if response.Response.TotalCount != nil && offset >= *response.Response.TotalCount {
+			break
+		}
+		if pageSize == 0 || pageSize < instancePageSize {
+			break
+		}
+	}
+	return instances, nil
 }
 
 func (client *TencentClient) FindInstancesByRunID(ctx context.Context, region, runID string) ([]RemoteInstance, error) {
@@ -376,30 +613,19 @@ func (client *TencentClient) FindInstancesByRunID(ctx context.Context, region, r
 	if err != nil {
 		return nil, err
 	}
+	request := newFindInstancesRequest(runID)
+	return listInstancesPaged(ctx, request, func(ctx context.Context, request *cvm.DescribeInstancesRequest) (*cvm.DescribeInstancesResponse, error) {
+		return cvmClient.DescribeInstancesWithContext(ctx, request)
+	})
+}
+
+func newFindInstancesRequest(runID string) *cvm.DescribeInstancesRequest {
 	request := cvm.NewDescribeInstancesRequest()
 	request.Filters = []*cvm.Filter{{
 		Name:   common.StringPtr("tag:" + runIDTagKey),
 		Values: common.StringPtrs([]string{runID}),
 	}}
-	response, err := cvmClient.DescribeInstancesWithContext(ctx, request)
-	if err != nil {
-		return nil, err
-	}
-	instances := make([]RemoteInstance, 0, len(response.Response.InstanceSet))
-	for _, item := range response.Response.InstanceSet {
-		if item == nil || item.InstanceId == nil || *item.InstanceId == "" {
-			continue
-		}
-		instance := RemoteInstance{
-			ID:    value(item.InstanceId),
-			State: value(item.InstanceState),
-		}
-		if len(item.PublicIpAddresses) > 0 {
-			instance.IP = value(item.PublicIpAddresses[0])
-		}
-		instances = append(instances, instance)
-	}
-	return instances, nil
+	return request
 }
 
 // ListInstances 返回地域内全部带 ManagedBy=tct 标签的实例。
@@ -408,47 +634,19 @@ func (client *TencentClient) ListInstances(ctx context.Context, region string) (
 	if err != nil {
 		return nil, err
 	}
+	request := newListInstancesRequest()
+	return listInstancesPaged(ctx, request, func(ctx context.Context, request *cvm.DescribeInstancesRequest) (*cvm.DescribeInstancesResponse, error) {
+		return cvmClient.DescribeInstancesWithContext(ctx, request)
+	})
+}
+
+func newListInstancesRequest() *cvm.DescribeInstancesRequest {
 	request := cvm.NewDescribeInstancesRequest()
 	request.Filters = []*cvm.Filter{{
 		Name:   common.StringPtr("tag:ManagedBy"),
 		Values: common.StringPtrs([]string{"tct"}),
 	}}
-	request.Limit = common.Int64Ptr(100)
-	instances := make([]RemoteInstance, 0)
-	offset := int64(0)
-	for {
-		request.Offset = common.Int64Ptr(offset)
-		response, err := cvmClient.DescribeInstancesWithContext(ctx, request)
-		if err != nil {
-			return nil, err
-		}
-		for _, item := range response.Response.InstanceSet {
-			if item == nil || item.InstanceId == nil || *item.InstanceId == "" {
-				continue
-			}
-			instance := RemoteInstance{
-				ID:    value(item.InstanceId),
-				State: value(item.InstanceState),
-				Name:  value(item.InstanceName),
-			}
-			instance.Tags = tagMap(item.Tags)
-			instance.RunID = instance.Tags["TCTRunID"]
-			instance.ManagedBy = instance.Tags["ManagedBy"]
-			if len(item.PublicIpAddresses) > 0 {
-				instance.IP = value(item.PublicIpAddresses[0])
-			}
-			instances = append(instances, instance)
-		}
-		total := int64(0)
-		if response.Response.TotalCount != nil {
-			total = *response.Response.TotalCount
-		}
-		offset += int64(len(response.Response.InstanceSet))
-		if len(response.Response.InstanceSet) == 0 || offset >= total {
-			break
-		}
-	}
-	return instances, nil
+	return request
 }
 
 func (client *TencentClient) CreateSecurityGroup(
@@ -457,18 +655,41 @@ func (client *TencentClient) CreateSecurityGroup(
 	sourceCIDR string,
 	name string,
 	sshPort int,
+	runID string,
 ) (string, error) {
+	if sshPort < 1 || sshPort > 65535 {
+		return "", fmt.Errorf("SSH 端口无效：%d", sshPort)
+	}
+	cidr, err := normalizeIPv4Source(sourceCIDR)
+	if err != nil {
+		return "", err
+	}
 	vpcClient, err := client.vpc(region)
 	if err != nil {
 		return "", err
 	}
-	if sshPort < 1 || sshPort > 65535 {
-		return "", fmt.Errorf("SSH 端口无效：%d", sshPort)
+	request := newSecurityGroupRequest(name, cidr, sshPort, runID)
+	response, err := vpcClient.CreateSecurityGroupWithPoliciesWithContext(ctx, request)
+	if err != nil {
+		return "", err
 	}
-	cidr := normalizeIPv4Source(sourceCIDR)
+	if response == nil || response.Response == nil ||
+		response.Response.SecurityGroup == nil || response.Response.SecurityGroup.SecurityGroupId == nil ||
+		*response.Response.SecurityGroup.SecurityGroupId == "" {
+		return "", fmt.Errorf("腾讯云创建安全组后没有返回 ID")
+	}
+	return *response.Response.SecurityGroup.SecurityGroupId, nil
+}
+
+func newSecurityGroupRequest(name string, cidr string, sshPort int, runID string) *vpc.CreateSecurityGroupWithPoliciesRequest {
 	request := vpc.NewCreateSecurityGroupWithPoliciesRequest()
 	request.GroupName = common.StringPtr(name)
 	request.GroupDescription = common.StringPtr("TempCloudTunnel local SOCKS5 proxy")
+	request.Tags = []*vpc.Tag{
+		{Key: common.StringPtr("ManagedBy"), Value: common.StringPtr("tct")},
+		{Key: common.StringPtr("Purpose"), Value: common.StringPtr("socks5")},
+		{Key: common.StringPtr(runIDTagKey), Value: common.StringPtr(runID)},
+	}
 	ingress := vpc.SecurityGroupPolicy{
 		PolicyIndex:       common.Int64Ptr(0),
 		Protocol:          common.StringPtr("TCP"),
@@ -489,17 +710,14 @@ func (client *TencentClient) CreateSecurityGroup(
 		Ingress: []*vpc.SecurityGroupPolicy{&ingress},
 		Egress:  []*vpc.SecurityGroupPolicy{&egress},
 	}
-	response, err := vpcClient.CreateSecurityGroupWithPoliciesWithContext(ctx, request)
-	if err != nil {
-		return "", err
-	}
-	if response.Response.SecurityGroup == nil || response.Response.SecurityGroup.SecurityGroupId == nil {
-		return "", fmt.Errorf("腾讯云创建安全组后没有返回 ID")
-	}
-	return *response.Response.SecurityGroup.SecurityGroupId, nil
+	return request
 }
 
 func (client *TencentClient) DeleteSecurityGroup(ctx context.Context, region, groupID string) error {
+	groupID = strings.TrimSpace(groupID)
+	if groupID == "" {
+		return errors.New("安全组 ID 不能为空")
+	}
 	vpcClient, err := client.vpc(region)
 	if err != nil {
 		return err
@@ -507,8 +725,18 @@ func (client *TencentClient) DeleteSecurityGroup(ctx context.Context, region, gr
 	request := vpc.NewDeleteSecurityGroupRequest()
 	request.SecurityGroupId = common.StringPtr(groupID)
 	_, err = vpcClient.DeleteSecurityGroupWithContext(ctx, request)
-	if isNotFoundError(err) {
+	return classifyDeleteSecurityGroupError(groupID, err)
+}
+
+func classifyDeleteSecurityGroupError(groupID string, err error) error {
+	if err == nil {
 		return nil
+	}
+	if isSecurityGroupNotFoundError(err) {
+		return nil
+	}
+	if isSecurityGroupInUseError(err) {
+		return fmt.Errorf("安全组 %s 正在使用，无法删除：%w：%w", groupID, ErrSecurityGroupInUse, err)
 	}
 	return err
 }
@@ -523,7 +751,8 @@ func (client *TencentClient) CreateInstance(ctx context.Context, region string, 
 	if err != nil {
 		return "", err
 	}
-	if len(response.Response.InstanceIdSet) == 0 || response.Response.InstanceIdSet[0] == nil {
+	if response == nil || response.Response == nil ||
+		len(response.Response.InstanceIdSet) == 0 || response.Response.InstanceIdSet[0] == nil {
 		return "", fmt.Errorf("腾讯云创建实例后没有返回实例 ID")
 	}
 	return *response.Response.InstanceIdSet[0], nil
@@ -576,7 +805,7 @@ func (client *TencentClient) WaitForInstanceIP(
 	instanceID string,
 	onState func(string),
 ) (RemoteInstance, error) {
-	return waitForInstanceIP(ctx, region, instanceID, client.DescribeInstance, instanceReadyTimeout, 4*time.Second, onState)
+	return waitForInstanceIPWithGrace(ctx, region, instanceID, client.DescribeInstance, instanceReadyTimeout, 4*time.Second, instanceNotFoundGrace, onState)
 }
 
 // instanceDescriber 是 DescribeInstance 的查询签名，测试可以注入固定结果。
@@ -593,44 +822,143 @@ func waitForInstanceIP(
 	poll time.Duration,
 	onState func(string),
 ) (RemoteInstance, error) {
-	deadline := time.Now().Add(timeout)
+	return waitForInstanceIPWithGrace(ctx, region, instanceID, describe, timeout, poll, instanceNotFoundGrace, onState)
+}
+
+func waitForInstanceIPWithGrace(
+	ctx context.Context,
+	region string,
+	instanceID string,
+	describe instanceDescriber,
+	timeout time.Duration,
+	poll time.Duration,
+	notFoundGrace time.Duration,
+	onState func(string),
+) (RemoteInstance, error) {
+	started := time.Now()
+	deadline, waitLimit, contextDeadline := waitDeadline(ctx, timeout)
+	graceDeadline := started.Add(notFoundGrace)
 	lastState := ""
+	var lastErr error
+	timer := time.NewTimer(poll)
+	defer timer.Stop()
 	for {
+		if err := ctx.Err(); err != nil {
+			return RemoteInstance{}, instanceIPContextError(err, instanceID, waitLimit, lastState, lastErr)
+		}
 		instance, err := describe(ctx, region, instanceID)
-		if errors.Is(err, ErrInstanceNotFound) {
-			return RemoteInstance{}, fmt.Errorf("实例 %s 已不存在", instanceID)
-		}
-		if errors.Is(err, ErrInstanceUnconfirmed) {
-			return RemoteInstance{}, fmt.Errorf("无法确认实例 %s 的状态，云 API 没有返回实例记录：%w", instanceID, err)
-		}
 		if err != nil {
-			return RemoteInstance{}, err
-		}
-		if instance == nil {
-			return RemoteInstance{}, fmt.Errorf("无法确认实例 %s 的状态，查询结果为 nil：%w", instanceID, ErrInstanceUnconfirmed)
-		}
-		if instance.State != lastState {
-			lastState = instance.State
-			if onState != nil {
-				onState(lastState)
+			if errors.Is(err, ErrInstanceNotFound) {
+				if !time.Now().Before(graceDeadline) {
+					return RemoteInstance{}, fmt.Errorf("实例 %s 已不存在：%w", instanceID, err)
+				}
+				lastErr = err
+			} else if errors.Is(err, ErrInstanceUnconfirmed) || IsRetryableError(err) {
+				lastErr = err
+			} else {
+				return RemoteInstance{}, err
+			}
+		} else if instance == nil {
+			lastErr = fmt.Errorf("无法确认实例 %s 的状态，查询结果为 nil：%w", instanceID, ErrInstanceUnconfirmed)
+		} else {
+			lastErr = nil
+			if instance.State != lastState {
+				lastState = instance.State
+				if onState != nil {
+					onState(lastState)
+				}
+			}
+			if instance.State == "RUNNING" && instance.IP != "" {
+				return *instance, nil
+			}
+			switch instance.State {
+			case "LAUNCH_FAILED", "STOPPED", "SHUTDOWN", "TERMINATING", "TERMINATED":
+				return RemoteInstance{}, fmt.Errorf("实例 %s 在等待公网 IP 时进入 %s 状态", instanceID, instance.State)
 			}
 		}
-		if instance.State == "RUNNING" && instance.IP != "" {
-			return *instance, nil
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return RemoteInstance{}, instanceIPContextError(ctxErr, instanceID, waitLimit, lastState, lastErr)
 		}
-		switch instance.State {
-		case "LAUNCH_FAILED", "STOPPED", "SHUTDOWN", "TERMINATING", "TERMINATED":
-			return RemoteInstance{}, fmt.Errorf("实例 %s 在等待公网 IP 时进入 %s 状态", instanceID, instance.State)
+		if !time.Now().Before(deadline) {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return RemoteInstance{}, instanceIPContextError(ctxErr, instanceID, waitLimit, lastState, lastErr)
+			}
+			var cause error
+			if contextDeadline {
+				cause = context.DeadlineExceeded
+			}
+			return RemoteInstance{}, instanceIPTimeoutError(instanceID, waitLimit, lastState, lastErr, cause)
 		}
-		if time.Now().After(deadline) {
-			return RemoteInstance{}, fmt.Errorf("实例 %s 在 %s 内未获得公网 IP，最后状态 %s", instanceID, timeout, lastState)
-		}
+		resetTimer(timer, poll)
 		select {
 		case <-ctx.Done():
-			return RemoteInstance{}, ctx.Err()
-		case <-time.After(poll):
+			return RemoteInstance{}, instanceIPContextError(ctx.Err(), instanceID, waitLimit, lastState, lastErr)
+		case <-timer.C:
 		}
 	}
+}
+
+func waitDeadline(ctx context.Context, timeout time.Duration) (time.Time, time.Duration, bool) {
+	deadline := time.Now().Add(timeout)
+	waitLimit := timeout
+	fromContext := false
+	if contextDeadline, ok := ctx.Deadline(); ok && !contextDeadline.After(deadline) {
+		deadline = contextDeadline
+		waitLimit = time.Until(contextDeadline)
+		if waitLimit < 0 {
+			waitLimit = 0
+		}
+		fromContext = true
+	}
+	return deadline, waitLimit, fromContext
+}
+
+func resetTimer(timer *time.Timer, duration time.Duration) {
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
+	timer.Reset(duration)
+}
+
+func instanceIPTimeoutError(
+	instanceID string,
+	waitLimit time.Duration,
+	lastState string,
+	lastErr error,
+	cause error,
+) error {
+	message := fmt.Sprintf(
+		"实例 %s 在 %s 内未获得公网 IP，最后状态 %s",
+		instanceID,
+		waitLimit.Round(time.Millisecond),
+		lastState,
+	)
+	switch {
+	case cause != nil && lastErr != nil:
+		return fmt.Errorf("%s：%w，最后错误：%w", message, cause, lastErr)
+	case cause != nil:
+		return fmt.Errorf("%s：%w", message, cause)
+	case lastErr != nil:
+		return fmt.Errorf("%s：%w", message, lastErr)
+	default:
+		return errors.New(message)
+	}
+}
+
+func instanceIPContextError(
+	err error,
+	instanceID string,
+	waitLimit time.Duration,
+	lastState string,
+	lastErr error,
+) error {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return instanceIPTimeoutError(instanceID, waitLimit, lastState, lastErr, err)
+	}
+	return err
 }
 
 func (client *TencentClient) TerminateInstance(ctx context.Context, region, instanceID string) error {
@@ -641,8 +969,23 @@ func (client *TencentClient) TerminateInstance(ctx context.Context, region, inst
 	request := cvm.NewTerminateInstancesRequest()
 	request.InstanceIds = common.StringPtrs([]string{instanceID})
 	_, err = cvmClient.TerminateInstancesWithContext(ctx, request)
-	if isNotFoundError(err) {
+	return classifyTerminateError(instanceID, err)
+}
+
+func classifyTerminateError(instanceID string, err error) error {
+	if err == nil || isNotFoundError(err) {
 		return nil
+	}
+	if code, ok := sdkErrorCode(err); ok {
+		switch code {
+		case "UnsupportedOperation.InstanceStateTerminated",
+			"UnsupportedOperation.InstanceStateTerminating":
+			return nil
+		case "UnsupportedOperation.InstanceStatePending":
+			return fmt.Errorf("实例 %s 正在创建，终止请求待重试：%w：%w", instanceID, ErrInstanceTerminationPending, err)
+		case "UnsupportedOperation.InstancesProtected":
+			return fmt.Errorf("实例 %s 已开启销毁保护，无法终止：%w：%w", instanceID, ErrInstanceProtected, err)
+		}
 	}
 	return err
 }
@@ -661,53 +1004,196 @@ func waitForTermination(
 	timeout time.Duration,
 	poll time.Duration,
 ) error {
-	deadline := time.Now().Add(timeout)
+	deadline, waitLimit, contextDeadline := waitDeadline(ctx, timeout)
+	lastState := ""
+	var lastErr error
+	timer := time.NewTimer(poll)
+	defer timer.Stop()
 	for {
+		if err := ctx.Err(); err != nil {
+			return terminationContextError(err, instanceID, waitLimit, lastState, lastErr)
+		}
 		instance, err := describe(ctx, region, instanceID)
 		confirmed, confirmErr := terminationConfirmed(instance, err)
 		if confirmed {
 			return nil
 		}
 		if confirmErr != nil {
-			return fmt.Errorf("无法确认实例 %s 的终止状态：%w", instanceID, confirmErr)
+			if errors.Is(confirmErr, ErrInstanceUnconfirmed) || IsRetryableError(confirmErr) {
+				lastErr = confirmErr
+			} else {
+				return confirmErr
+			}
+		} else {
+			lastErr = nil
+			if instance != nil {
+				lastState = instance.State
+			}
 		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("实例 %s 在 %s 内未终止", instanceID, timeout)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return terminationContextError(ctxErr, instanceID, waitLimit, lastState, lastErr)
 		}
+		if !time.Now().Before(deadline) {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return terminationContextError(ctxErr, instanceID, waitLimit, lastState, lastErr)
+			}
+			var cause error
+			if contextDeadline {
+				cause = context.DeadlineExceeded
+			}
+			return terminationTimeoutError(instanceID, waitLimit, lastState, lastErr, cause)
+		}
+		resetTimer(timer, poll)
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(poll):
+			return terminationContextError(ctx.Err(), instanceID, waitLimit, lastState, lastErr)
+		case <-timer.C:
 		}
 	}
+}
+
+func terminationTimeoutError(
+	instanceID string,
+	waitLimit time.Duration,
+	lastState string,
+	lastErr error,
+	cause error,
+) error {
+	message := fmt.Sprintf("实例 %s 在 %s 内未终止", instanceID, waitLimit.Round(time.Millisecond))
+	if lastState != "" {
+		message += "，最后状态 " + lastState
+	}
+	switch {
+	case cause != nil && lastErr != nil:
+		return fmt.Errorf("%s：%w，最后错误：%w", message, cause, lastErr)
+	case cause != nil:
+		return fmt.Errorf("%s：%w", message, cause)
+	case lastErr != nil:
+		return fmt.Errorf("%s：%w", message, lastErr)
+	default:
+		return errors.New(message)
+	}
+}
+
+func terminationContextError(
+	err error,
+	instanceID string,
+	waitLimit time.Duration,
+	lastState string,
+	lastErr error,
+) error {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return terminationTimeoutError(instanceID, waitLimit, lastState, lastErr, err)
+	}
+	return err
 }
 
 func isNotFoundError(err error) bool {
+	code, ok := sdkErrorCode(err)
+	if !ok || strings.HasPrefix(code, "AuthFailure.") {
+		return false
+	}
+	switch code {
+	case "InvalidInstanceId.NotFound",
+		"ResourceNotFound.InvalidInstanceIdNotFound",
+		"InvalidSecurityGroupId.NotFound",
+		"InvalidSecurityGroupID.NotFound":
+		return true
+	}
+	return code == "ResourceNotFound" || strings.HasPrefix(code, "ResourceNotFound.")
+}
+
+func isSecurityGroupNotFoundError(err error) bool {
+	code, ok := sdkErrorCode(err)
+	if !ok || strings.HasPrefix(code, "AuthFailure.") {
+		return false
+	}
+	switch code {
+	case "InvalidSecurityGroupId.NotFound", "InvalidSecurityGroupID.NotFound", "ResourceNotFound":
+		return true
+	}
+	return strings.HasPrefix(code, "ResourceNotFound.")
+}
+
+func isSecurityGroupInUseError(err error) bool {
+	code, ok := sdkErrorCode(err)
+	return ok && (code == "ResourceInUse" || strings.HasPrefix(code, "ResourceInUse."))
+}
+
+func sdkErrorCode(err error) (string, bool) {
+	if err == nil {
+		return "", false
+	}
+	var sdkError *tcerr.TencentCloudSDKError
+	if errors.As(err, &sdkError) && sdkError.Code != "" {
+		return sdkError.Code, true
+	}
+	return "", false
+}
+
+func isResponseParseError(err error) bool {
+	code, ok := sdkErrorCode(err)
+	return ok && code == "ClientError.ParseJsonError"
+}
+
+// IsRetryableError 判断云调用错误是否属于限流、网络抖动或资源暂不可用等可重试类别。
+func IsRetryableError(err error) bool {
 	if err == nil {
 		return false
 	}
-	var sdkError *tcerr.TencentCloudSDKError
-	if errors.As(err, &sdkError) {
-		code := sdkError.Code
-		if strings.HasPrefix(code, "AuthFailure.") {
-			return false
-		}
-		switch code {
-		case "InvalidInstanceId.NotFound",
-			"InvalidSecurityGroupId.NotFound",
-			"InvalidSecurityGroupID.NotFound":
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if errors.Is(err, ErrSecurityGroupInUse) {
+		return true
+	}
+	if errors.Is(err, ErrInstanceTerminationPending) {
+		return true
+	}
+	if code, ok := sdkErrorCode(err); ok {
+		switch {
+		case code == "RequestLimitExceeded" || strings.HasPrefix(code, "RequestLimitExceeded."):
+			return true
+		case code == "ResourceInUse" || strings.HasPrefix(code, "ResourceInUse."):
+			return true
+		case code == "ClientError.NetworkError",
+			code == "ClientError.IOError",
+			code == "ClientError.HttpStatusCodeError":
+			return true
+		case code == "InternalError" || strings.HasPrefix(code, "InternalError."):
 			return true
 		}
 	}
-	return false
+	var netErr net.Error
+	return errors.As(err, &netErr)
 }
 
-func normalizeIPv4Source(source string) string {
+func isRetryableCloudError(err error) bool {
+	return IsRetryableError(err)
+}
+
+// IsRetryableCloudError 是 IsRetryableError 的导出别名，供其他包统一判断可重试云错误。
+func IsRetryableCloudError(err error) bool {
+	return IsRetryableError(err)
+}
+
+func normalizeIPv4Source(source string) (string, error) {
 	source = strings.TrimSpace(source)
-	if strings.Contains(source, "/") {
-		return source
+	if source == "" {
+		return "0.0.0.0/0", nil
 	}
-	return source + "/32"
+	if strings.Contains(source, "/") {
+		ip, network, err := net.ParseCIDR(source)
+		if err != nil || ip.To4() == nil || strings.Contains(source, ":") {
+			return "", fmt.Errorf("安全组来源必须是合法的 IPv4 地址或 CIDR：%q", source)
+		}
+		return network.String(), nil
+	}
+	ip := net.ParseIP(source)
+	if ip == nil || ip.To4() == nil || strings.Contains(source, ":") {
+		return "", fmt.Errorf("安全组来源必须是合法的 IPv4 地址或 CIDR：%q", source)
+	}
+	return ip.To4().String() + "/32", nil
 }
 
 func value[Value any](input *Value) Value {

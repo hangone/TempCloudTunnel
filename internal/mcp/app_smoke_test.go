@@ -123,7 +123,7 @@ func TestMCPAppSmokeInteractive(t *testing.T) {
 			names[name] = true
 		}
 	}
-	want := []string{"quickstart", "plan", "up", "status", "check", "exec", "logs", "doctor", "regions", "list", "down"}
+	want := []string{"quickstart", "plan", "up", "status", "check", "exec", "logs", "doctor", "regions", "list", "stop", "restart", "down", "terminate", "reap"}
 	if len(names) != len(want) {
 		t.Fatalf("工具数量 = %d，期望 %d：%v", len(names), len(want), names)
 	}
@@ -175,4 +175,82 @@ func TestMCPAppHelpAndPrintConfig(t *testing.T) {
 	if !strings.Contains(stdout.String(), "[mcp_servers.tct]") {
 		t.Fatalf("codex 配置缺少表头：%s", stdout.String())
 	}
+}
+
+func TestMCPAppSmokeResourcesAndPrompts(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("TCT_STATE_DIR", filepath.Join(root, "state"))
+	t.Setenv("TCT_CONFIG", filepath.Join(root, "config.json"))
+	t.Setenv("TCT_CRED", filepath.Join(root, "credentials.json"))
+	t.Setenv("TENCENTCLOUD_SECRET_ID", "")
+	t.Setenv("TENCENTCLOUD_SECRET_KEY", "")
+
+	send, read, stop := startMCP(t, "--state-dir", filepath.Join(root, "state"))
+	defer stop()
+	send(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`)
+	_ = read()
+	send(`{"jsonrpc":"2.0","method":"notifications/initialized"}`)
+
+	send(`{"jsonrpc":"2.0","id":2,"method":"resources/list"}`)
+	list := read()
+	result, _ := list["result"].(map[string]any)
+	resources, _ := result["resources"].([]any)
+	uris := map[string]bool{}
+	for _, item := range resources {
+		resource, _ := item.(map[string]any)
+		if uri, ok := resource["uri"].(string); ok {
+			uris[uri] = true
+		}
+	}
+	for _, uri := range []string{"tct://status", "tct://commands", "tct://state", "tct://skill"} {
+		if !uris[uri] {
+			t.Fatalf("资源列表缺少 %s：%v", uri, uris)
+		}
+	}
+
+	send(`{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"tct://state"}}`)
+	stateResponse := read()
+	stateResult, _ := stateResponse["result"].(map[string]any)
+	contents, _ := stateResult["contents"].([]any)
+	if len(contents) != 1 {
+		t.Fatalf("tct://state 内容数量 = %d", len(contents))
+	}
+	content, _ := contents[0].(map[string]any)
+	if content["uri"] != "tct://state" || strings.TrimSpace(asStringForTest(content["text"])) != "null" {
+		t.Fatalf("tct://state 内容 = %#v", content)
+	}
+
+	send(`{"jsonrpc":"2.0","id":4,"method":"prompts/list"}`)
+	promptsResponse := read()
+	promptsResult, _ := promptsResponse["result"].(map[string]any)
+	prompts, _ := promptsResult["prompts"].([]any)
+	names := map[string]bool{}
+	for _, item := range prompts {
+		prompt, _ := item.(map[string]any)
+		if name, ok := prompt["name"].(string); ok {
+			names[name] = true
+		}
+	}
+	if !names["open-cheap-proxy"] || !names["diagnose-proxy"] {
+		t.Fatalf("提示词列表 = %v", names)
+	}
+
+	send(`{"jsonrpc":"2.0","id":5,"method":"prompts/get","params":{"name":"diagnose-proxy","arguments":{}}}`)
+	diagnose := read()
+	diagnoseResult, _ := diagnose["result"].(map[string]any)
+	messages, _ := diagnoseResult["messages"].([]any)
+	if len(messages) != 1 {
+		t.Fatalf("diagnose-proxy 消息数量 = %d", len(messages))
+	}
+	message, _ := messages[0].(map[string]any)
+	messageContent, _ := message["content"].(map[string]any)
+	text, _ := messageContent["text"].(string)
+	if !strings.Contains(text, "stop") || !strings.Contains(text, "restart") || !strings.Contains(text, "down") || !strings.Contains(text, "confirmed=true") {
+		t.Fatalf("diagnose-proxy 指引 = %q", text)
+	}
+}
+
+func asStringForTest(value any) string {
+	text, _ := value.(string)
+	return text
 }

@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode"
@@ -19,9 +20,10 @@ import (
 )
 
 const (
-	ConnectTimeout = 15 * time.Second
-	copyBufferSize = 64 * 1024
-	maxDomainSize  = 255
+	ConnectTimeout     = 15 * time.Second
+	copyBufferSize     = 64 * 1024
+	maxDomainSize      = 255
+	defaultIdleTimeout = 10 * time.Minute
 )
 
 type TunnelFactory func(context.Context, string, string) (net.Conn, error)
@@ -35,14 +37,30 @@ var (
 	ErrInvalidPort       = errors.New("SOCKS5 目标端口无效")
 	ErrProtocolVersion   = errors.New("SOCKS5 协议版本或保留字段无效")
 	ErrTunnelUnavailable = errors.New("SOCKS5 无法建立远程连接")
+	ErrIdleTimeout       = errors.New("连接空闲超时")
 )
 
 type ServeOptions struct {
-	ListenHost string
-	ListenPort int
-	Tunnel     TunnelFactory
-	OnReady    func(net.Addr)
-	OnDone     func(error)
+	ListenHost  string
+	ListenPort  int
+	Tunnel      TunnelFactory
+	MaxConns    int
+	IdleTimeout time.Duration
+	OnReady     func(net.Addr)
+	OnDone      func(error)
+}
+
+// normalizeServeLimits 把零值和负值替换为 SOCKS5 默认并发上限与空闲超时。
+func normalizeServeLimits(options ServeOptions) (int, time.Duration) {
+	maxConns := options.MaxConns
+	if maxConns <= 0 {
+		maxConns = defaultForwardMaxConns
+	}
+	idleTimeout := options.IdleTimeout
+	if idleTimeout <= 0 {
+		idleTimeout = defaultIdleTimeout
+	}
+	return maxConns, idleTimeout
 }
 
 func Serve(ctx context.Context, options ServeOptions) (returnErr error) {
@@ -66,6 +84,8 @@ func Serve(ctx context.Context, options ServeOptions) (returnErr error) {
 
 // serveAccepted 在已监听的 listener 上接受 SOCKS5 连接，退出时按固定顺序收尾。
 func serveAccepted(ctx context.Context, listener net.Listener, options ServeOptions) (returnErr error) {
+	maxConns, idleTimeout := normalizeServeLimits(options)
+	slots := make(chan struct{}, maxConns)
 	var connections sync.Map
 	var active sync.WaitGroup
 	var connectionsMu sync.Mutex
@@ -126,16 +146,28 @@ func serveAccepted(ctx context.Context, listener net.Listener, options ServeOpti
 			}
 			return acceptErr
 		}
+		if err := verifyPeerUser(connection); err != nil {
+			_ = connection.Close()
+			continue
+		}
+		select {
+		case slots <- struct{}{}:
+		default:
+			_ = connection.Close()
+			continue
+		}
 		if !registerConnection(connection) {
+			<-slots
 			_ = connection.Close()
 			continue
 		}
 		go func() {
+			defer func() { <-slots }()
 			defer func() {
 				connections.Delete(connection)
 				active.Done()
 			}()
-			_ = HandleContext(ctx, connection, options.Tunnel)
+			_ = handleContextWithIdleTimeout(ctx, connection, options.Tunnel, idleTimeout)
 		}()
 	}
 }
@@ -145,6 +177,10 @@ func Handle(client net.Conn, tunnel TunnelFactory) error {
 }
 
 func HandleContext(parent context.Context, client net.Conn, tunnel TunnelFactory) error {
+	return handleContextWithIdleTimeout(parent, client, tunnel, 0)
+}
+
+func handleContextWithIdleTimeout(parent context.Context, client net.Conn, tunnel TunnelFactory, idleTimeout time.Duration) error {
 	if client == nil {
 		return errors.New("SOCKS5 客户端连接为空")
 	}
@@ -221,7 +257,7 @@ func HandleContext(parent context.Context, client net.Conn, tunnel TunnelFactory
 		_ = deadline.SetDeadline(time.Time{})
 	}
 
-	return relayContext(parent, client, tunnelConnection)
+	return relayContextWithIdleTimeout(parent, client, tunnelConnection, idleTimeout)
 }
 
 func readDestination(reader io.Reader, addressType byte) (string, int, error) {
@@ -299,25 +335,26 @@ func ctxErrorOr(err error, parent context.Context) error {
 }
 
 // tunnelFailureReply 把隧道建立错误映射为 SOCKS5 REP 码。
-// 1 一般失败、3 网络不可达、4 主机不可达、5 连接被拒绝、6 TTL 过期。
+// 1 一般失败、3 网络不可达、4 主机不可达、5 连接被拒绝，超时错误统一返回 4。
 func tunnelFailureReply(err error) byte {
 	if err == nil {
 		return 1
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
-		return 6
+		return 4
 	}
 	if errors.Is(err, context.Canceled) {
 		return 1
 	}
 	var dnsErr *net.DNSError
 	if errors.As(err, &dnsErr) {
+		// DNS 解析超时和解析失败都映射为主机不可达。
 		return 4
 	}
 	var operationErr *net.OpError
 	if errors.As(err, &operationErr) {
 		if operationErr.Timeout() {
-			return 6
+			return 4
 		}
 		var syscallErr *os.SyscallError
 		if errors.As(operationErr.Err, &syscallErr) {
@@ -334,7 +371,7 @@ func tunnelFailureReply(err error) byte {
 	}
 	var netErr net.Error
 	if errors.As(err, &netErr) && netErr.Timeout() {
-		return 6
+		return 4
 	}
 	var openErr *ssh.OpenChannelError
 	if errors.As(err, &openErr) {
@@ -354,6 +391,13 @@ func relay(client, remote net.Conn) error {
 }
 
 func relayContext(ctx context.Context, client, remote net.Conn) error {
+	return relayContextWithIdleTimeout(ctx, client, remote, 0)
+}
+
+func relayContextWithIdleTimeout(ctx context.Context, client, remote net.Conn, idleTimeout time.Duration) error {
+	if idleTimeout > 0 {
+		return relayWithIdleTimeout(ctx, client, remote, idleTimeout)
+	}
 	var group sync.WaitGroup
 	group.Add(2)
 	copyDirection := func(destination, source net.Conn) {
@@ -381,4 +425,108 @@ func relayContext(ctx context.Context, client, remote net.Conn) error {
 	case <-done:
 	}
 	return nil
+}
+
+type relayActivity struct {
+	last   atomic.Int64
+	notify chan struct{}
+}
+
+func newRelayActivity() *relayActivity {
+	activity := &relayActivity{notify: make(chan struct{}, 1)}
+	activity.last.Store(time.Now().UnixNano())
+	return activity
+}
+
+func (activity *relayActivity) touch() {
+	activity.last.Store(time.Now().UnixNano())
+	select {
+	case activity.notify <- struct{}{}:
+	default:
+	}
+}
+
+func (activity *relayActivity) idleFor() time.Duration {
+	return time.Since(time.Unix(0, activity.last.Load()))
+}
+
+type activityConn struct {
+	net.Conn
+	activity *relayActivity
+}
+
+func (connection *activityConn) Read(buffer []byte) (int, error) {
+	read, err := connection.Conn.Read(buffer)
+	if read > 0 {
+		connection.activity.touch()
+	}
+	return read, err
+}
+
+func (connection *activityConn) Write(buffer []byte) (int, error) {
+	written, err := connection.Conn.Write(buffer)
+	if written > 0 {
+		connection.activity.touch()
+	}
+	return written, err
+}
+
+// relayWithIdleTimeout 双向转发数据，任一方向出现读写活动时刷新空闲计时器。
+// 空闲时间达到 idleTimeout 后关闭两端连接并返回 ErrIdleTimeout。
+func relayWithIdleTimeout(ctx context.Context, client, remote net.Conn, idleTimeout time.Duration) error {
+	activity := newRelayActivity()
+	clientActivity := &activityConn{Conn: client, activity: activity}
+	remoteActivity := &activityConn{Conn: remote, activity: activity}
+	var group sync.WaitGroup
+	group.Add(2)
+	copyDirection := func(destination, source net.Conn, destinationRaw net.Conn) {
+		defer group.Done()
+		_, _ = io.CopyBuffer(destination, source, make([]byte, copyBufferSize))
+		if closer, ok := destinationRaw.(interface{ CloseWrite() error }); ok {
+			_ = closer.CloseWrite()
+		} else {
+			_ = destinationRaw.Close()
+		}
+	}
+	go copyDirection(remoteActivity, clientActivity, remote)
+	go copyDirection(clientActivity, remoteActivity, client)
+	done := make(chan struct{})
+	go func() {
+		group.Wait()
+		close(done)
+	}()
+	timer := time.NewTimer(idleTimeout)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			_ = client.Close()
+			_ = remote.Close()
+			<-done
+			return ctx.Err()
+		case <-done:
+			return nil
+		case <-activity.notify:
+			resetTimer(timer, idleTimeout)
+		case <-timer.C:
+			if remaining := idleTimeout - activity.idleFor(); remaining > 0 {
+				timer.Reset(remaining)
+				continue
+			}
+			_ = client.Close()
+			_ = remote.Close()
+			<-done
+			return ErrIdleTimeout
+		}
+	}
+}
+
+func resetTimer(timer *time.Timer, duration time.Duration) {
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
+	timer.Reset(duration)
 }

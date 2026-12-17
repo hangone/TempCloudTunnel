@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"sync"
 	"syscall"
@@ -21,7 +22,7 @@ import (
 )
 
 const (
-	proxyStartTimeout  = 35 * time.Second
+	proxyStartGrace    = 10 * time.Second
 	proxyStopTimeout   = 8 * time.Second
 	proxyLogRotateSize = 4 * 1024 * 1024
 )
@@ -34,6 +35,7 @@ type launchOptions struct {
 	SSHPort      int
 	BindAddress  string
 	AcceptNewKey bool
+	WaitTimeout  time.Duration
 	Paths        paths
 	Context      context.Context
 }
@@ -50,11 +52,15 @@ func launchProxy(options launchOptions) (proxyState, error) {
 	if options.Context == nil {
 		options.Context = context.Background()
 	}
+	waitTimeout := options.WaitTimeout
+	if waitTimeout <= 0 {
+		waitTimeout = defaultWaitTimeout
+	}
 	current, err := inspectProxy(options.Paths.ProxyStatus)
 	if err != nil {
 		return proxyState{}, err
 	}
-	if current.State == "running" {
+	if current.State == "running" || current.State == "starting" {
 		stopped, stopErr := stopProxy(options.Paths.ProxyStatus)
 		if stopErr != nil {
 			return proxyState{}, stopErr
@@ -66,6 +72,8 @@ func launchProxy(options launchOptions) (proxyState, error) {
 				current,
 			)
 		}
+	} else if current.State == "stale" || current.State == "stopped" || current.State == "failed" {
+		_ = removeIfExists(options.Paths.ProxyStatus)
 	}
 	if options.State == nil || options.State.Password == "" {
 		return proxyState{}, fail("INSTANCE_PASSWORD_MISSING", "状态文件缺少实例 SSH 密码。")
@@ -140,6 +148,7 @@ func launchProxy(options launchOptions) (proxyState, error) {
 		"--ssh-user", options.SSHUser,
 		"--listen-host", options.ListenHost,
 		"--listen-port", strconv.Itoa(options.ListenPort),
+		"--wait-timeout", waitTimeout.String(),
 	)
 	if options.BindAddress != "" {
 		command.Args = append(command.Args, "--ssh-bind-address", options.BindAddress)
@@ -152,17 +161,18 @@ func launchProxy(options launchOptions) (proxyState, error) {
 	command.Stderr = logHandle
 	command.Dir = options.Paths.StateDir
 	command.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	_ = os.Remove(options.Paths.ProxyStatus)
 	if err := command.Start(); err != nil {
 		return proxyState{}, fail("PROXY_START_FAILED", "无法启动代理进程：%v", err)
 	}
-	_ = os.Remove(options.Paths.ProxyStatus)
 	pid := command.Process.Pid
-	status, err := waitForProxyContext(options.Context, options.Paths, pid, runID, proxyStartTimeout)
+	status, err := waitForProxyContext(options.Context, options.Paths, pid, runID, waitTimeout+proxyStartGrace)
 	if err != nil {
 		_ = command.Process.Kill()
-		_, _ = command.Process.Wait()
+		_ = command.Wait()
 		return proxyState{}, err
 	}
+	go command.Wait()
 	return status, nil
 }
 
@@ -183,7 +193,7 @@ func waitForProxyContext(ctx context.Context, filePaths paths, pid int, runID st
 			if status.State == "running" && status.PID == pid && status.RunID == runID && status.ListenPort > 0 {
 				return status, nil
 			}
-			if status.State == "failed" {
+			if status.State == "failed" && status.RunID == runID {
 				return proxyState{}, failDetails("PROXY_START_FAILED", "代理进程报告启动失败。", status)
 			}
 		}
@@ -214,16 +224,26 @@ func proxyFailure(loadErr error, filePaths paths, pid int, message string, state
 func stopProxy(path string) (bool, error) {
 	state, err := inspectProxy(path)
 	if err != nil {
+		_ = quarantineProxyState(path)
 		return false, err
 	}
-	if state.State == "stale" {
+	if state.State == "stale" || state.State == "stopped" || state.State == "failed" {
+		_ = removeIfExists(path)
 		return false, nil
 	}
-	if state.State != "running" || state.PID <= 0 {
+	if state.State != "running" && state.State != "starting" {
+		_ = removeIfExists(path)
 		return false, nil
+	}
+	if state.PID <= 0 {
+		state.State, state.RecordedPID, state.PID = "stale", state.PID, 0
+		_ = saveProxyState(path, state)
+		return false, failDetails("PROXY_PID_UNVERIFIED", "代理状态缺少可验证的进程号。", state)
 	}
 	verified, err := verifyProxyProcess(state.PID, state.RunID)
 	if err != nil || !verified {
+		state.State, state.RecordedPID, state.PID = "stale", state.PID, 0
+		_ = saveProxyState(path, state)
 		return false, failDetails("PROXY_PID_UNVERIFIED", "无法验证代理进程身份，未发送信号。", state)
 	}
 	process, err := os.FindProcess(state.PID)
@@ -232,6 +252,7 @@ func stopProxy(path string) (bool, error) {
 	}
 	if err := process.Signal(syscall.SIGTERM); err != nil {
 		if errors.Is(err, os.ErrProcessDone) {
+			_ = removeIfExists(path)
 			return false, nil
 		}
 		return false, fail("PROXY_STOP_FAILED", "无法向代理进程发送 SIGTERM：%v", err)
@@ -239,11 +260,21 @@ func stopProxy(path string) (bool, error) {
 	deadline := time.Now().Add(proxyStopTimeout)
 	for time.Now().Before(deadline) {
 		if !processExists(state.PID) {
+			_ = removeIfExists(path)
 			return true, nil
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
 	return false, fail("PROXY_STOP_TIMEOUT", "代理进程未在超时内退出：%d", state.PID)
+}
+
+func quarantineProxyState(path string) error {
+	target := path + ".invalid"
+	_ = os.Remove(target)
+	if err := os.Rename(path, target); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 func runProxyDaemon(args []string) int {
@@ -258,8 +289,14 @@ func runProxyDaemon(args []string) int {
 	sshUser := argumentValue(args, "--ssh-user")
 	sshPort := integerValue(args, "--ssh-port", 22)
 	listenPort := integerValue(args, "--listen-port", 1080)
-	bindAddress := argumentValue(args, "--ssh-bind-address")
+	bindAddress := effectiveSSHBindAddress(argumentValue(args, "--ssh-bind-address"))
 	acceptNewKey := hasFlag(args, "--accept-new-host-key")
+	waitTimeout := defaultWaitTimeout
+	if value := argumentValue(args, "--wait-timeout"); value != "" {
+		if parsed, parseErr := time.ParseDuration(value); parseErr == nil && parsed > 0 {
+			waitTimeout = parsed
+		}
+	}
 
 	if stateFile == "" || logFile == "" || knownHosts == "" || secretFile == "" ||
 		runID == "" || instanceID == "" || sshHost == "" || listenHost == "" {
@@ -280,14 +317,40 @@ func runProxyDaemon(args []string) int {
 	}
 	defer logHandle.Close()
 	logger := log.New(logHandle, "", log.LstdFlags)
+	statusWriter := &proxyStatusWriter{path: stateFile}
 	failProxy := func(code string, err error) {
 		logger.Printf("%s: %v", code, err)
-		_ = saveProxyState(stateFile, proxyState{
+		_ = statusWriter.save(proxyState{
 			State:      "failed",
+			PID:        os.Getpid(),
 			RunID:      runID,
 			InstanceID: instanceID,
 			LastError:  err.Error(),
 		})
+	}
+
+	status := proxyState{
+		State:      "starting",
+		PID:        os.Getpid(),
+		RunID:      runID,
+		InstanceID: instanceID,
+		ListenHost: listenHost,
+		SSHHost:    sshHost,
+		SSHPort:    sshPort,
+		StartedAt:  now(),
+	}
+	var statusMu sync.Mutex
+	var lastFailureMu sync.Mutex
+	lastFailure := ""
+	writeStatus := func() {
+		statusMu.Lock()
+		defer statusMu.Unlock()
+		if err := statusWriter.save(status); err != nil {
+			logger.Printf("state write failed: %v", err)
+		}
+	}
+	if err := saveProxyState(stateFile, status); err != nil {
+		logger.Printf("state write failed: %v", err)
 	}
 
 	tunnel := proxy.NewSSHTunnel(proxy.SSHOptions{
@@ -300,7 +363,19 @@ func runProxyDaemon(args []string) int {
 		BindAddress:      bindAddress,
 		ConnectTimeout:   proxy.ConnectTimeout,
 	})
-	if err := tunnel.Start(ctx); err != nil {
+	waitCtx, cancelWait := context.WithTimeout(ctx, waitTimeout)
+	attempt := 0
+	logger.Printf("waiting for SSH %s@%s:%d (timeout %s)", sshUser, sshHost, sshPort, waitTimeout)
+	err = tunnel.StartWithRetry(waitCtx, proxy.SSHRetryInterval, func(connectErr error) {
+		attempt++
+		logger.Printf("SSH not ready (attempt %d): %v", attempt, connectErr)
+		statusMu.Lock()
+		status.LastError = connectErr.Error()
+		statusMu.Unlock()
+		writeStatus()
+	})
+	cancelWait()
+	if err != nil {
 		failProxy("SSH_CONNECT_FAILED", err)
 		return 1
 	}
@@ -310,28 +385,10 @@ func runProxyDaemon(args []string) int {
 		_ = tunnel.Close()
 	}()
 	logger.Printf("SSH connected to %s@%s:%d", sshUser, sshHost, sshPort)
-
-	status := proxyState{
-		State:      "running",
-		PID:        os.Getpid(),
-		RunID:      runID,
-		InstanceID: instanceID,
-		ListenHost: listenHost,
-		SSHHost:    sshHost,
-		SSHPort:    sshPort,
-		StartedAt:  now(),
-	}
-	statusWriter := &proxyStatusWriter{path: stateFile}
-	var statusMu sync.Mutex
-	var lastFailureMu sync.Mutex
-	lastFailure := ""
-	writeStatus := func() {
-		statusMu.Lock()
-		defer statusMu.Unlock()
-		if err := statusWriter.save(status); err != nil {
-			logger.Printf("state write failed: %v", err)
-		}
-	}
+	statusMu.Lock()
+	status.State = "running"
+	status.LastError = ""
+	statusMu.Unlock()
 	tunnelMonitorStop := make(chan struct{})
 	tunnelMonitorDone := make(chan struct{})
 	tunnelFailed := make(chan error, 1)
@@ -412,6 +469,14 @@ func runProxyDaemon(args []string) int {
 		return 1
 	}
 	return 0
+}
+
+// effectiveSSHBindAddress 在 macOS 上为空配置选择非回环网卡 IPv4，避免系统路由选中 utun。
+func effectiveSSHBindAddress(configured string) string {
+	if configured != "" || runtime.GOOS != "darwin" {
+		return configured
+	}
+	return proxy.DiscoverSSHBindAddress()
 }
 
 func openRotatedLog(path string) (*os.File, error) {

@@ -31,8 +31,10 @@ type fakeResource struct {
 	createdIDs        []string
 	createErr         error
 	groups            []string
+	groupRunIDs       []string
 	groupDeleteErr    error
 	terminateErr      error
+	terminateErrs     []error
 	waitTerminatedErr error
 	terminateCalls    int
 	groupsDeleted     []string
@@ -95,8 +97,9 @@ func (resource *fakeResource) ListInstances(_ context.Context, _ string) ([]clou
 	return nil, nil
 }
 
-func (resource *fakeResource) CreateSecurityGroup(_ context.Context, _, _, _ string, _ int) (string, error) {
+func (resource *fakeResource) CreateSecurityGroup(_ context.Context, _, _, _ string, _ int, runID string) (string, error) {
 	resource.groups = append(resource.groups, "sg-test")
+	resource.groupRunIDs = append(resource.groupRunIDs, runID)
 	return "sg-test", nil
 }
 
@@ -135,6 +138,11 @@ func (resource *fakeResource) WaitForInstanceIP(_ context.Context, region, insta
 
 func (resource *fakeResource) TerminateInstance(_ context.Context, _, _ string) error {
 	resource.terminateCalls++
+	if len(resource.terminateErrs) > 0 {
+		err := resource.terminateErrs[0]
+		resource.terminateErrs = resource.terminateErrs[1:]
+		return err
+	}
 	return resource.terminateErr
 }
 
@@ -599,8 +607,9 @@ func TestDownKeepsRecoveryStateWhenTerminationIsUnconfirmed(t *testing.T) {
 		t.Fatal(err)
 	}
 	resource := &fakeResource{
-		described:    []*cloud.RemoteInstance{{ID: state.InstanceID, State: "RUNNING"}},
-		terminateErr: errors.New("终止请求失败"),
+		described:         []*cloud.RemoteInstance{{ID: state.InstanceID, State: "RUNNING"}},
+		terminateErr:      errors.New("终止请求失败"),
+		waitTerminatedErr: errors.New("等待终止超时"),
 	}
 	command := commandContext{Paths: filePaths, Resource: resource}
 	result, err := command.down()
@@ -760,7 +769,7 @@ func TestGroupRetryStopsOnCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	attempts := 0
-	resource := &fakeResource{groupDeleteErr: errors.New("busy"), deleteOrder: func(string) {
+	resource := &fakeResource{groupDeleteErr: errors.Join(cloud.ErrSecurityGroupInUse, errors.New("busy")), deleteOrder: func(string) {
 		attempts++
 		cancel()
 	}}
@@ -1199,34 +1208,52 @@ func TestReconcilePendingRunIgnoresTerminatedInstance(t *testing.T) {
 }
 
 func TestTerminateRejectsUnmanagedInstance(t *testing.T) {
-	filePaths := mustResolveTestPaths(t)
-	resource := &fakeResource{
-		described: []*cloud.RemoteInstance{{
-			ID:        "ins-unmanaged",
-			State:     "RUNNING",
-			Name:      "someone-elses-server",
-			ManagedBy: "",
-		}},
-	}
-	command := commandContext{
-		Options: commandOptions{
-			Region:     "ap-guangzhou",
-			InstanceID: "ins-unmanaged",
-			Confirm:    true,
-		},
-		Paths:    filePaths,
-		Resource: resource,
-	}
-	_, err := command.terminate()
-	if err == nil {
-		t.Fatal("未托管实例被 terminate 接受")
-	}
-	appErr, ok := err.(*Error)
-	if !ok || appErr.Code != "INSTANCE_NOT_MANAGED" {
-		t.Fatalf("错误 = %#v", err)
-	}
-	if resource.terminateCalls != 0 {
-		t.Fatalf("未托管实例被终止 %d 次", resource.terminateCalls)
+	for _, test := range []struct {
+		name      string
+		saveLocal bool
+	}{
+		{name: "无本地状态"},
+		{name: "本地状态一致但缺少托管标签", saveLocal: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			filePaths := mustResolveTestPaths(t)
+			if test.saveLocal {
+				if err := saveMachineState(filePaths.StateFile, &machineState{
+					InstanceID: "ins-unmanaged",
+					Region:     "ap-guangzhou",
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			resource := &fakeResource{
+				described: []*cloud.RemoteInstance{{
+					ID:        "ins-unmanaged",
+					State:     "RUNNING",
+					Name:      "someone-elses-server",
+					ManagedBy: "",
+				}},
+			}
+			command := commandContext{
+				Options: commandOptions{
+					Region:     "ap-guangzhou",
+					InstanceID: "ins-unmanaged",
+					Confirm:    true,
+				},
+				Paths:    filePaths,
+				Resource: resource,
+			}
+			_, err := command.terminate()
+			if err == nil {
+				t.Fatal("未托管实例被 terminate 接受")
+			}
+			appErr, ok := err.(*Error)
+			if !ok || appErr.Code != "INSTANCE_NOT_MANAGED" {
+				t.Fatalf("错误 = %#v", err)
+			}
+			if resource.terminateCalls != 0 {
+				t.Fatalf("未托管实例被终止 %d 次", resource.terminateCalls)
+			}
+		})
 	}
 }
 
@@ -1423,6 +1450,20 @@ func TestStatusUsesCloudAndProxyState(t *testing.T) {
 			proxy:       proxyState{State: "running", PID: os.Getpid(), RunID: "run"},
 			active:      false,
 			present:     false,
+		},
+		{
+			name:    "terminated instance",
+			remote:  &cloud.RemoteInstance{ID: "ins-status", State: "TERMINATED"},
+			proxy:   proxyState{State: "running", PID: os.Getpid(), RunID: "run"},
+			active:  false,
+			present: false,
+		},
+		{
+			name:    "launch failed instance",
+			remote:  &cloud.RemoteInstance{ID: "ins-status", State: "LAUNCH_FAILED"},
+			proxy:   proxyState{State: "running", PID: os.Getpid(), RunID: "run"},
+			active:  false,
+			present: false,
 		},
 		{
 			name:        "instance query unclear",

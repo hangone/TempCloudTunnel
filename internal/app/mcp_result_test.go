@@ -63,15 +63,18 @@ func TestMCPResultPreservesRemoteCommandFailure(t *testing.T) {
 
 func TestMCPToolCatalogIncludesQuickstart(t *testing.T) {
 	tools := mcpTools(defaultOptions())
-	if len(tools) != 11 {
-		t.Fatalf("MCP 工具数量 = %d，期望 11", len(tools))
+	if len(tools) != 15 {
+		t.Fatalf("MCP 工具数量 = %d，期望 15", len(tools))
 	}
 	names := make([]string, 0, len(tools))
 	for _, tool := range tools {
 		names = append(names, tool.Name)
 	}
-	if !strings.Contains(strings.Join(names, ","), "quickstart") {
-		t.Fatalf("MCP 工具缺少 quickstart：%v", names)
+	joined := strings.Join(names, ",")
+	for _, name := range []string{"quickstart", "stop", "restart", "terminate", "reap"} {
+		if !strings.Contains(joined, name) {
+			t.Fatalf("MCP 工具缺少 %s：%v", name, names)
+		}
 	}
 	for _, tool := range tools {
 		if tool.Name != "quickstart" {
@@ -145,7 +148,7 @@ func TestMCPResultPreservesErrorDetails(t *testing.T) {
 }
 
 func TestMCPArgumentErrorsUseStableCode(t *testing.T) {
-	_, err := decodeMCPArgs(json.RawMessage(`{"unknown_field":true}`))
+	_, err := decodeMCPArgs(json.RawMessage(`{"unknown_field":true}`), nil)
 	if err == nil {
 		t.Fatal("未知字段应返回错误")
 	}
@@ -289,6 +292,12 @@ func TestMCPStatusResourcePreservesBusinessErrorCode(t *testing.T) {
 		StateDir:        filepath.Join(t.TempDir(), "state"),
 		CredentialsPath: filepath.Join(t.TempDir(), "missing.json"),
 	}
+	if err := saveMachineState(filepath.Join(global.StateDir, "state.json"), &machineState{
+		InstanceID: "ins-test",
+		Region:     "ap-guangzhou",
+	}); err != nil {
+		t.Fatal(err)
+	}
 	var statusResource mcp.Resource
 	for _, resource := range mcpResources(global) {
 		if resource.URI == "tct://status" {
@@ -403,7 +412,7 @@ func TestMCPUpValidatesNameAndImageOptions(t *testing.T) {
 		args string
 		code string
 	}{
-		{"超长实例名", `{"name":"` + strings.Repeat("a", 70) + `"}`, "INSTANCE_NAME_TOO_LONG"},
+		{"超长实例名", `{"name":"` + strings.Repeat("a", 113) + `"}`, "INSTANCE_NAME_TOO_LONG"},
 		{"镜像缺少地域", `{"image_id":"img-custom"}`, "IMAGE_ID_REQUIRES_REGION"},
 	}
 	for _, test := range cases {
@@ -440,7 +449,8 @@ func TestMCPUsesConfigDefaultsWhenArgsOmitted(t *testing.T) {
 	if options.Region != "ap-guangzhou" || options.TTL != "90m" || options.Bandwidth != 25 || options.ListenPort != 2080 {
 		t.Fatalf("配置默认值 = %#v", options)
 	}
-	args, decodeErr := decodeMCPArgs(json.RawMessage(`{"no_proxy":true}`))
+	up := findMCPTool(t, mcpTools(defaultOptions()), "up")
+	args, decodeErr := decodeMCPArgs(json.RawMessage(`{"no_proxy":true}`), up.InputSchema["properties"].(map[string]any))
 	if decodeErr != nil {
 		t.Fatal(decodeErr)
 	}
@@ -469,19 +479,76 @@ func TestMCPPrintConfigUsesAbsoluteStateDir(t *testing.T) {
 }
 
 func TestMCPStatusRejectsUnknownFields(t *testing.T) {
-	options := defaultOptions()
-	for _, tool := range mcpTools(options) {
-		if tool.Name != "status" {
+	isolationEnv(t)
+	root := t.TempDir()
+	tools := mcpTools(commandOptions{StateDir: root, CredentialsPath: filepath.Join(root, "missing.json")})
+	for _, test := range []struct{ name, args string }{
+		{"status", `{"bogus":true}`},
+		{"status", `{"lines":2}`},
+		{"logs", `{"lines":1,"confirmed":false}`},
+		{"logs", `{"Lines":2}`},
+		{"down", `{"ttl":"2h"}`},
+	} {
+		tool := findMCPTool(t, tools, test.name)
+		result, err := tool.Handler(t.Context(), json.RawMessage(test.args))
+		if err != nil || !result.IsError || len(result.Content) != 1 {
+			t.Errorf("%s %s: result = %#v, err = %v", test.name, test.args, result, err)
 			continue
 		}
-		result, err := tool.Handler(context.Background(), json.RawMessage(`{"bogus":true}`))
-		if err != nil {
-			t.Fatalf("status 协议错误：%v", err)
+		response := decodePayload(t, []byte(result.Content[0].Text))
+		if response.Error == nil || response.Error.Code != "ARGUMENT_INVALID" {
+			t.Errorf("%s %s: %s", test.name, test.args, result.Content[0].Text)
 		}
-		if !result.IsError || !strings.Contains(result.Content[0].Text, "ARGUMENT_INVALID") {
-			t.Fatalf("status 未知字段结果 = %#v", result)
+	}
+	for _, tool := range tools {
+		if tool.InputSchema["additionalProperties"] != false {
+			t.Errorf("%s must advertise a closed argument schema", tool.Name)
+		}
+	}
+}
+
+func TestMCPOpenCheapProxyPrompt(t *testing.T) {
+	for _, prompt := range mcpPrompts() {
+		if prompt.Name != "open-cheap-proxy" {
+			continue
+		}
+		items, err := prompt.Handler(t.Context(), map[string]string{"budget": "0.12", "ttl": "45m"})
+		if err != nil || len(items) != 1 {
+			t.Fatalf("prompt = %#v, err = %v", items, err)
+		}
+		text := items[0].Text
+		if strings.Contains(text, "data.recommended") || !strings.Contains(text, "recommended") {
+			t.Errorf("expected unwrapped plan result: %s", text)
+		}
+		if strings.Count(text, "max_hourly=0.12") != 2 || !strings.Contains(text, "ttl=45m") {
+			t.Errorf("expected budget and TTL: %s", text)
+		}
+		remaining := text
+		for _, step := range []string{"plan", "up", "check", "exit_ip", "down", "confirmed=true"} {
+			_, rest, found := strings.Cut(remaining, step)
+			if !found {
+				t.Fatalf("expected %q in workflow order: %s", step, text)
+			}
+			remaining = rest
 		}
 		return
 	}
-	t.Fatal("缺少 status 工具")
+	t.Fatal("missing open-cheap-proxy prompt")
+}
+
+func TestMCPPrintConfigRejectsBlankClient(t *testing.T) {
+	for _, args := range [][]string{
+		{"--print-config", ""}, {"--print-config", " \t"}, {"--print-config="}, {"--print-config= "}, {"--print-config"},
+	} {
+		var output bytes.Buffer
+		code := Run(append([]string{"mcp", "--json"}, args...), &output, io.Discard)
+		if code != 2 {
+			t.Errorf("%q: exit = %d, output = %s", args, code, output.String())
+			continue
+		}
+		response := decodePayload(t, output.Bytes())
+		if response.Error == nil || response.Error.Code != "ARGUMENT_INVALID" {
+			t.Errorf("%q: %s", args, output.String())
+		}
+	}
 }

@@ -16,8 +16,6 @@ func quoted(values []string, separator string, quote func(string) string) string
 
 func shQuote(value string) string { return "'" + strings.ReplaceAll(value, "'", `'\''`) + "'" }
 
-func shWords(values []string) string { return shQuote(strings.Join(values, " ")) }
-
 func (current node) scope() string { return shQuote(" " + strings.Join(current.valueFlags, " ") + " ") }
 
 func (out *script) shell(zsh bool) {
@@ -26,10 +24,13 @@ func (out *script) shell(zsh bool) {
 	if zsh {
 		out.WriteString(`    local index=2 cursor=$CURRENT
     local -a __tct_commands specs
+    local value
 `)
 	} else {
 		out.WriteString(`    local index=1 cursor=$COMP_CWORD
     local -a words=("${COMP_WORDS[@]}")
+    local -a positional=() options=()
+    local value candidate
 `)
 	}
 	out.printf("    local scope=%s\n", out.nodes[0].scope())
@@ -52,21 +53,38 @@ func (out *script) shell(zsh bool) {
 	out.WriteString(`        esac
     done
     if [[ "$cur" == --*=* ]]; then
-        local token="${cur%%=*}" prefix="${cur#*=}" value
-        case "$token" in
+        local token="${cur%%=*}" prefix="${cur#*=}"
+        case "$command_path" in
 `)
-	for _, token := range slices.Sorted(maps.Keys(out.enums)) {
-		values := out.enums[token]
-		out.printf("            %s)\n", shQuote(token))
-		if zsh {
-			out.printf("                for value in %s; do\n", quoted(values, " ", shQuote))
-			out.WriteString(`                    [[ "$value" == "$prefix"* ]] && compadd -Q -- "$token=$value"
-                done
-`)
-		} else {
-			out.printf("                COMPREPLY=($(compgen -P \"$token=\" -W %s -- \"$prefix\"))\n", shWords(values))
+	for _, commandPath := range slices.Sorted(maps.Keys(out.enums)) {
+		enums := out.enums[commandPath]
+		if len(enums) == 0 {
+			continue
 		}
-		out.WriteString("                return 0 ;;\n")
+		out.printf("            %s)\n", shQuote(commandPath))
+		out.WriteString("                case \"$token\" in\n")
+		for _, token := range slices.Sorted(maps.Keys(enums)) {
+			values := enums[token]
+			out.printf("                    %s)\n", shQuote(token))
+			if zsh {
+				out.printf("                        for value in %s; do\n", quoted(values, " ", shQuote))
+				out.WriteString(`                            if [[ "$value" == "$prefix"* ]]; then
+                                compadd -Q -- "$token=$value"
+                            fi
+                        done
+`)
+			} else {
+				out.WriteString("                        COMPREPLY=()\n")
+				out.printf("                        for value in %s; do\n", quoted(values, " ", shQuote))
+				out.WriteString(`                            if [[ "$value" == "$prefix"* ]]; then
+                                COMPREPLY+=("$token=$value")
+                            fi
+                        done
+`)
+			}
+			out.WriteString("                        return 0 ;;\n")
+		}
+		out.WriteString("                esac\n                ;;\n")
 	}
 	out.WriteString("        esac\n    fi\n    case \"$command_path\" in\n")
 	for _, current := range out.nodes {
@@ -88,8 +106,20 @@ else
 fi
 `, function, out.Name)
 	} else {
-		out.printf(`    [[ "$cur" == -* ]] && positional=''
-    COMPREPLY=($(compgen -W "$positional $options" -- "$cur"))
+		out.printf(`    COMPREPLY=()
+    if [[ "$cur" == -* ]]; then
+        for candidate in "${options[@]}"; do
+            if [[ "$candidate" == "$cur"* ]]; then
+                COMPREPLY+=("$candidate")
+            fi
+        done
+    else
+        for candidate in "${positional[@]}" "${options[@]}"; do
+            if [[ "$candidate" == "$cur"* ]]; then
+                COMPREPLY+=("$candidate")
+            fi
+        done
+    fi
     return 0
 }
 complete -F %s %s
@@ -106,13 +136,24 @@ func (out *script) bashCommand(current node) {
 		if !flag.TakesValue {
 			continue
 		}
-		out.printf("                %s) ", quoted(flag.tokens(), "|", shQuote))
-		if len(flag.Values) > 0 {
-			out.printf("COMPREPLY=($(compgen -W %s -- \"$cur\")); ", shWords(flag.Values))
+		tokens := flag.tokens()
+		if len(tokens) == 0 {
+			continue
 		}
-		out.WriteString("return 0 ;;\n")
+		out.printf("                %s)\n", quoted(tokens, "|", shQuote))
+		if len(flag.Values) > 0 {
+			out.WriteString("                    COMPREPLY=()\n")
+			out.printf("                    for value in %s; do\n", quoted(flag.Values, " ", shQuote))
+			out.WriteString(`                        if [[ "$value" == "$cur"* ]]; then
+                            COMPREPLY+=("$value")
+                        fi
+                    done
+`)
+		}
+		out.WriteString("                    return 0 ;;\n")
 	}
-	out.printf("            esac\n            local positional=%s options=%s\n", shWords(current.positional), shWords(current.options))
+	out.printf("            esac\n            positional=(%s) options=(%s)\n",
+		quoted(current.positional, " ", shQuote), quoted(current.options, " ", shQuote))
 }
 
 var zshEscapes = strings.NewReplacer(`\`, `\\`, `[`, `\[`, `]`, `\]`, `:`, `\:`, `(`, `\(`, `)`, `\)`, `"`, `\"`, `$`, `\$`, "`", "\\`")
@@ -165,6 +206,42 @@ var fishEscapes = strings.NewReplacer(`\`, `\\`, `'`, `\'`)
 
 func fishQuote(value string) string { return "'" + fishEscapes.Replace(value) + "'" }
 
+func fishSafeWord(value string) bool {
+	if value == "" {
+		return false
+	}
+	for _, runeValue := range value {
+		switch {
+		case runeValue >= 'a' && runeValue <= 'z':
+		case runeValue >= 'A' && runeValue <= 'Z':
+		case runeValue >= '0' && runeValue <= '9':
+		case strings.ContainsRune("_./:+-", runeValue):
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func fishConditionWord(value string) string {
+	if fishSafeWord(value) {
+		return value
+	}
+	return fishQuote(value)
+}
+
+func fishArguments(values []string) string {
+	tokens := make([]string, len(values))
+	for index, value := range values {
+		if fishSafeWord(value) {
+			tokens[index] = value
+		} else {
+			tokens[index] = fishQuote(value)
+		}
+	}
+	return fishQuote(strings.Join(tokens, " "))
+}
+
 func fishDescription(text string) string {
 	if text == "" {
 		return ""
@@ -178,12 +255,13 @@ func (out *script) fish() {
 	for _, current := range out.nodes {
 		prefix := base
 		if current.path != "" {
-			condition, seen := "__fish_use_subcommand", "__fish_seen_subcommand_from "+current.Name
+			name := fishConditionWord(current.Name)
+			condition, seen := "__fish_use_subcommand", "__fish_seen_subcommand_from "+name
 			if current.path != current.Name {
-				parent := "__fish_seen_subcommand_from " + current.parent + "; and "
+				parent := "__fish_seen_subcommand_from " + fishConditionWord(current.parent) + "; and "
 				condition, seen = parent+"not "+seen, parent+seen
 			}
-			out.printf("%s -n %s -a %s%s\n", base, fishQuote(condition), fishQuote(singleLine(current.Name)), fishDescription(current.Description))
+			out.printf("%s -n %s -a %s%s\n", base, fishQuote(condition), fishArguments([]string{singleLine(current.Name)}), fishDescription(current.Description))
 			prefix = base + " -n " + fishQuote(seen)
 		}
 		for _, flag := range current.Flags {
@@ -197,13 +275,13 @@ func (out *script) fish() {
 			if flag.TakesValue {
 				out.WriteString(" -r")
 				if len(flag.Values) > 0 {
-					out.printf(" -f -a %s", fishQuote(strings.Join(flag.Values, " ")))
+					out.printf(" -f -a %s", fishArguments(flag.Values))
 				}
 			}
 			out.printf("%s\n", fishDescription(flag.Description))
 		}
 		if len(current.Arguments) > 0 {
-			out.printf("%s -f -a %s\n", prefix, fishQuote(strings.Join(current.Arguments, " ")))
+			out.printf("%s -f -a %s\n", prefix, fishArguments(current.Arguments))
 		}
 	}
 }
@@ -221,8 +299,16 @@ func (out *script) powerShell() {
     }
     $enumValues = @{
 `, psQuote(out.Name))
-	for _, token := range slices.Sorted(maps.Keys(out.enums)) {
-		out.printf("        %s = %s\n", psQuote(token), psArray(out.enums[token]))
+	for _, scopePath := range slices.Sorted(maps.Keys(out.enums)) {
+		enums := out.enums[scopePath]
+		if len(enums) == 0 {
+			continue
+		}
+		out.printf("        %s = @{\n", psQuote(scopePath))
+		for _, token := range slices.Sorted(maps.Keys(enums)) {
+			out.printf("            %s = %s\n", psQuote(token), psArray(enums[token]))
+		}
+		out.WriteString("        }\n")
 	}
 	out.WriteString("    }\n    $descriptions = @{\n")
 	descriptions := make(map[string]string)
@@ -258,10 +344,16 @@ func (out *script) powerShell() {
         if (!$scopes.ContainsKey($path)) { return }
         $scopeValueFlags = $scopes[$path].ValueFlags
     }
+    $scopeEnums = $enumValues[$path]
+    if ($null -eq $scopeEnums) { $scopeEnums = @{} }
     $prev = if ($words.Count) { $words[-1] }
-    if ($prev -and ($scopeValueFlags -contains $prev)) {
-        if (!$enumValues.ContainsKey($prev)) { return }
-        $candidates = $enumValues[$prev]
+    if ($wordToComplete -match '^(--[^=]+)=(.*)$') {
+        $token = $Matches[1]
+        if (!$scopeEnums.ContainsKey($token)) { return }
+        $candidates = @($scopeEnums[$token] | ForEach-Object { "${token}=$_" })
+    } elseif ($prev -and ($scopeValueFlags -contains $prev)) {
+        if (!$scopeEnums.ContainsKey($prev)) { return }
+        $candidates = $scopeEnums[$prev]
     } elseif ($wordToComplete.StartsWith('-')) {
         $candidates = $scopes[$path].Options
     } else {

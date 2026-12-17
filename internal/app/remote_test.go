@@ -2,10 +2,14 @@ package app
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"os"
 	"strings"
 	"testing"
+	"time"
+
+	"golang.org/x/term"
 )
 
 func TestShellQuote(t *testing.T) {
@@ -53,20 +57,20 @@ func TestCloudInstanceNameUsesFixedPrefix(t *testing.T) {
 	}
 }
 
-func TestValidateInstanceNameRejectsNamesOver64Bytes(t *testing.T) {
-	if err := validateInstanceName("TempCloudTunnel-" + strings.Repeat("a", 48)); err != nil {
+func TestValidateInstanceNameRejectsNamesOver128Bytes(t *testing.T) {
+	if err := validateInstanceName("TempCloudTunnel-" + strings.Repeat("a", 112)); err != nil {
 		t.Fatal(err)
 	}
-	if err := validateInstanceName("TempCloudTunnel-" + strings.Repeat("a", 49)); err == nil || err.Code != "INSTANCE_NAME_TOO_LONG" {
+	if err := validateInstanceName("TempCloudTunnel-" + strings.Repeat("a", 113)); err == nil || err.Code != "INSTANCE_NAME_TOO_LONG" {
 		t.Fatalf("超长名称错误 = %#v", err)
 	}
 }
 
-func TestUpRejectsInstanceNameOver64BytesBeforeCloudAccess(t *testing.T) {
+func TestUpRejectsInstanceNameOver128BytesBeforeCloudAccess(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	exitCode := Run([]string{
 		"up",
-		"--name", strings.Repeat("a", 49),
+		"--name", strings.Repeat("a", 113),
 		"--state-dir", t.TempDir(),
 	}, &stdout, &stderr)
 	if exitCode != 2 {
@@ -152,7 +156,7 @@ func TestExecRequiresSeparator(t *testing.T) {
 }
 
 func TestShellWithoutTTYReturnsInteractiveError(t *testing.T) {
-	if stdinIsTerminalForTest() {
+	if term.IsTerminal(int(os.Stdin.Fd())) {
 		t.Skip("测试终端本身是 TTY")
 	}
 	var stdout, stderr bytes.Buffer
@@ -198,7 +202,46 @@ func TestExecTextWritesOutputStreamsSeparately(t *testing.T) {
 	}
 }
 
-func stdinIsTerminalForTest() bool {
-	info, err := os.Stdin.Stat()
-	return err == nil && info.Mode()&os.ModeCharDevice != 0
+func TestShellReleasesInputForPanel(t *testing.T) {
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	defer writer.Close()
+	output, remote, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer output.Close()
+	defer remote.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		forwardShellInput(ctx, reader, remote)
+	}()
+	if _, err := writer.WriteString("exit\r"); err != nil {
+		t.Fatal(err)
+	}
+	if err := output.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	buffer := make([]byte, 5)
+	if _, err := io.ReadFull(output, buffer); err != nil || string(buffer) != "exit\r" {
+		t.Fatalf("shell input %q, error %v", buffer, err)
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("shell input still active")
+	}
+	if _, err := writer.WriteString("r"); err != nil {
+		t.Fatal(err)
+	}
+	if key, err := readPanelKey(reader, 100); err != nil || key != "r" {
+		t.Fatalf("panel key %q, error %v", key, err)
+	}
 }
