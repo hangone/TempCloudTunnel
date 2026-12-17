@@ -393,7 +393,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol
 ```bash
 which tct
 tct doctor
-echo $TENCENTCLOUD_SECRET_ID
+test -n "$TENCENTCLOUD_SECRET_ID" && echo "TENCENTCLOUD_SECRET_ID 已设置"
 ```
 
 常见原因：
