@@ -26,10 +26,18 @@ func tcpPeerUID(connection *net.TCPConn) (int, bool, error) {
 			credentialErr = err
 			return
 		}
-		uid = int(credentials.Uid)
-		supported = true
+		uid, supported = ucredUID(credentials)
 	}); err != nil {
 		return 0, false, err
 	}
 	return uid, supported, credentialErr
+}
+
+// ucredUID 把 SO_PEERCRED 返回的 UID 转换为进程 UID。
+// Linux 对 TCP 套接字不提供对端凭据，内核返回 UID -1，此时按不支持处理。
+func ucredUID(credentials *unix.Ucred) (int, bool) {
+	if credentials == nil || credentials.Uid == ^uint32(0) {
+		return 0, false
+	}
+	return int(credentials.Uid), true
 }
