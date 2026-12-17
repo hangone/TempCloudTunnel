@@ -226,7 +226,7 @@ func (panel *tuiPanel) loop(input io.Reader) error {
 }
 
 func (panel *tuiPanel) enter() error {
-	state, err := term.MakeRaw(panel.input)
+	state, err := enableTerminalRaw(panel.input)
 	if err != nil {
 		return fail("TERMINAL_RAW_FAILED", "无法切换终端到 raw 模式：%v", err)
 	}
@@ -245,7 +245,7 @@ func (panel *tuiPanel) close() {
 	if panel.output != nil {
 		_, _ = io.WriteString(panel.output, "\x1b[?2004l\x1b[?25h\x1b[?1049l")
 	}
-	_ = term.Restore(panel.input, state)
+	_ = restoreTerminal(panel.input, state)
 }
 
 func (panel *tuiPanel) refresh(message string, manual bool) {

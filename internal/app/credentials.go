@@ -266,7 +266,7 @@ func expandPath(value string) (string, error) {
 	if value == "~" {
 		return os.UserHomeDir()
 	}
-	if strings.HasPrefix(value, "~/") {
+	if strings.HasPrefix(value, "~/") || strings.HasPrefix(value, `~\`) {
 		home, err := os.UserHomeDir()
 		if err != nil {
 			return "", err

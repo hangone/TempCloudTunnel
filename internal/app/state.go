@@ -84,7 +84,7 @@ func (kind stateFileKind) read(path string, target any) (bool, error) {
 		return false, fail(kind.unreadable, "无法检查%s %s：%v", kind.label, path, err)
 	}
 	mode := info.Mode()
-	if !mode.IsRegular() || mode.Perm()&0o077 != 0 {
+	if !mode.IsRegular() || !privateFilePermissions(mode) {
 		switch kind {
 		case pendingFile:
 			return false, fail("PENDING_STATE_PERMISSIONS", "待确认记录必须是权限 0600 的普通文件：%s", path)
@@ -224,13 +224,4 @@ func writePrivateJSON(path string, value any) error {
 		return fail("STATE_SYNC_FAILED", "无法同步状态目录：%v", err)
 	}
 	return nil
-}
-
-func syncDirectory(path string) error {
-	directory, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	defer directory.Close()
-	return directory.Sync()
 }

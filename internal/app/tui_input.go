@@ -5,19 +5,7 @@ import (
 	"io"
 	"os"
 	"strings"
-
-	"golang.org/x/sys/unix"
 )
-
-func terminalReadable(file *os.File, timeout int) (bool, error) {
-	descriptors := []unix.PollFd{{Fd: int32(file.Fd()), Events: unix.POLLIN}}
-	for {
-		count, err := unix.Poll(descriptors, timeout)
-		if !errors.Is(err, unix.EINTR) {
-			return count > 0, err
-		}
-	}
-}
 
 func panelByte(input io.Reader, timeout int) (byte, error) {
 	if file, ok := input.(*os.File); ok {

@@ -72,7 +72,7 @@ func (command *commandContext) shell() (any, error) {
 		return nil, fail("SSH_SESSION_FAILED", "无法创建 SSH 会话：%v", err)
 	}
 	defer session.Close()
-	width, height, err := term.GetSize(input)
+	width, height, err := terminalSize(input)
 	if err != nil {
 		return nil, fail("TERMINAL_SIZE_FAILED", "无法读取终端尺寸：%v", err)
 	}
@@ -111,24 +111,10 @@ func (command *commandContext) shell() (any, error) {
 		defer stdin.Close()
 		forwardShellInput(ctx, os.Stdin, stdin)
 	}()
-	windowChanges := make(chan os.Signal, 1)
-	signal.Notify(windowChanges, syscall.SIGWINCH)
-	defer signal.Stop(windowChanges)
-	resizeDone := make(chan struct{})
-	defer close(resizeDone)
-	go func() {
-		for {
-			select {
-			case <-windowChanges:
-				nextWidth, nextHeight, sizeErr := term.GetSize(input)
-				if sizeErr == nil {
-					_ = session.WindowChange(nextHeight, nextWidth)
-				}
-			case <-resizeDone:
-				return
-			}
-		}
-	}()
+	stopResize := watchTerminalResize(input, func(width, height int) {
+		_ = session.WindowChange(height, width)
+	})
+	defer stopResize()
 	waitErr := session.Wait()
 	cancel()
 	_ = client.Close()
@@ -177,7 +163,7 @@ type rawTerminal struct {
 }
 
 func makeTerminalRaw(input int) (*rawTerminal, error) {
-	state, err := term.MakeRaw(input)
+	state, err := enableTerminalRaw(input)
 	if err != nil {
 		return nil, fail("TERMINAL_RAW_FAILED", "无法切换终端到 raw 模式：%v", err)
 	}
@@ -188,11 +174,9 @@ func makeTerminalRaw(input int) (*rawTerminal, error) {
 		defer signal.Stop(signals)
 		select {
 		case received := <-signals:
-			_ = term.Restore(input, state)
+			_ = restoreTerminal(input, state)
 			signal.Reset(received)
-			if process, processErr := os.FindProcess(os.Getpid()); processErr == nil {
-				_ = process.Signal(received)
-			}
+			reraiseSignal(received)
 		case <-restore:
 		}
 	}()
@@ -205,7 +189,7 @@ func makeTerminalRaw(input int) (*rawTerminal, error) {
 
 func (terminal *rawTerminal) Close() {
 	terminal.closeOnce.Do(func() {
-		_ = term.Restore(terminal.input, terminal.state)
+		_ = restoreTerminal(terminal.input, terminal.state)
 		close(terminal.restoreDone)
 	})
 }

@@ -178,13 +178,13 @@ func installSkill(path string, force bool) (bool, *Error) {
 	}
 	tempPath := temp.Name()
 	defer os.Remove(tempPath)
-	if err := temp.Chmod(fileMode); err != nil {
-		temp.Close()
-		return false, fail("SKILL_WRITE_FAILED", "无法设置 Skill 文件权限：%v", err)
-	}
 	if _, err := temp.WriteString(embeddedSkill); err != nil {
 		temp.Close()
 		return false, fail("SKILL_WRITE_FAILED", "无法写入 Skill 文件：%v", err)
+	}
+	if err := temp.Chmod(fileMode); err != nil {
+		temp.Close()
+		return false, fail("SKILL_WRITE_FAILED", "无法设置 Skill 文件权限：%v", err)
 	}
 	if err := temp.Sync(); err != nil {
 		temp.Close()

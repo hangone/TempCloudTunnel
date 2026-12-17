@@ -131,7 +131,7 @@ tct check                               # 通过代理请求出口 IP
 
 监听端只实现 SOCKS5，`http://127.0.0.1:1080` 会让客户端发 HTTP CONNECT 并被断开。`tct stop` 只停本地代理，实例继续计费；`tct restart` 用状态文件恢复隧道。
 
-代理只监听回环地址，只支持 TCP CONNECT，并发连接上限默认 128，连接空闲 10 分钟后关闭，关闭时保留双向半关闭语义。Linux 上代理通过 `SO_PEERCRED` 校验本地 TCP 对端 UID，只接受与当前进程同一用户的连接；macOS 内核对 TCP 套接字不提供对端凭证，代理跳过 UID 校验，依靠回环绑定限制访问范围。macOS 上未传 `--ssh-bind-address` 时，代理自动用 `ipconfig getifaddr` 依次查询 `en0`、`en1`，选择第一个非回环 IPv4 作为 SSH 出站绑定，显式参数优先，切换 Wi-Fi 后需要重启代理。
+代理只监听回环地址，只支持 TCP CONNECT，并发连接上限默认 128，连接空闲 10 分钟后关闭，关闭时保留双向半关闭语义。Linux 上代理通过 `SO_PEERCRED` 校验本地 TCP 对端 UID，只接受与当前进程同一用户的连接；macOS 和 Windows 内核对 TCP 套接字不提供对端凭证，代理跳过 UID 校验，依靠回环绑定限制访问范围。macOS 上未传 `--ssh-bind-address` 时，代理自动用 `ipconfig getifaddr` 依次查询 `en0`、`en1`，选择第一个非回环 IPv4 作为 SSH 出站绑定，显式参数优先，切换 Wi-Fi 后需要重启代理。
 
 ## TTL 与清理
 
@@ -172,7 +172,7 @@ MCP 工具共 15 个：quickstart、plan、up、status、exec、check、logs、d
 ## 约束
 
 - 抢占式实例按秒计费，公网流量另计，可能被腾讯云回收。
-- 状态目录默认 `~/.local/state/tct`；设置 `XDG_STATE_HOME` 时位于 `$XDG_STATE_HOME/tct`。配置目录、凭据目录、状态目录权限必须是 0700，配置文件、凭据文件和状态文件权限必须是 0600。已有目录权限过宽时命令直接拒绝并返回错误码：配置读写返回 `CONFIG_DIRECTORY_PERMISSIONS`，`init` 写凭据返回 `CREDENTIAL_DIR_PERMISSIONS_FAILED`，加载凭据返回 `CREDENTIAL_DIR_PERMISSIONS`，状态写操作返回 `STATE_DIR_PERMISSIONS_FAILED`；`tct doctor` 同时报告失败并提示运行 `chmod 700`。
+- 状态目录默认 `~/.local/state/tct`；设置 `XDG_STATE_HOME` 时位于 `$XDG_STATE_HOME/tct`。macOS 和 Linux 上，配置目录、凭据目录、状态目录权限必须是 0700，配置文件、凭据文件和状态文件权限必须是 0600。已有目录权限过宽时命令直接拒绝并返回错误码：配置读写返回 `CONFIG_DIRECTORY_PERMISSIONS`，`init` 写凭据返回 `CREDENTIAL_DIR_PERMISSIONS_FAILED`，加载凭据返回 `CREDENTIAL_DIR_PERMISSIONS`，状态写操作返回 `STATE_DIR_PERMISSIONS_FAILED`；`tct doctor` 同时报告失败并提示运行 `chmod 700`。Windows 上跳过 POSIX 权限位检查，文件继承目录 ACL。
 - 配置文件必须是普通文件，符号链接、目录和特殊文件返回 `CONFIG_FILE_NOT_REGULAR`。
 - 配置文件 `region` 匹配 `^[a-z0-9]+(?:-[a-z0-9]+)*$`，实例名加 `TempCloudTunnel-` 前缀后最长 128 字节，`bandwidth_mbps` 取 1 到 200。
 - `plan` 和 `up` 调用 `DescribeZoneInstanceConfigInfos` 时把 `zone`、`instance-type` 和 `instance-charge-type=SPOTPAID` 写入 `Filters`；候选要求 `Status=SELL` 且排除 `StatusCategory=WithoutStock`，并排除 GPU/FPGA 机型。临时安全组带标签 `ManagedBy=tct`、`Purpose=socks5`、`TCTRunID`，出站规则 `Protocol=ALL`、`Port="all"`。

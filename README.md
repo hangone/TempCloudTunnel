@@ -25,7 +25,7 @@
 - 内置 Agent Skill，`tct skill install --client codex` 一条命令完成安装。
 - 记录实例状态、临时安全组和不确定的创建请求，后续命令可以核对并清理。
 - 生成 bash、zsh、fish、PowerShell 补全脚本。
-- 使用 Go 编译成单个二进制，支持 macOS 和 Linux。
+- 使用 Go 编译成单个二进制，支持 macOS、Linux 和 Windows。
 
 ## 安装
 
@@ -41,13 +41,40 @@ go build -o tct ./cmd/tct
 
 `tct --version`、`tct version` 和 `tct -version` 输出相同的版本行。
 
+Windows 上执行 `go build -o tct.exe ./cmd/tct`，然后运行 `.\tct.exe --version`。
+
 也可以安装到 Go 的用户二进制目录：
 
 ```bash
 go install github.com/hangone/TempCloudTunnel/cmd/tct@latest
 ```
 
-预编译版本发布在 [GitHub Releases](https://github.com/hangone/TempCloudTunnel/releases)。下载对应平台的文件后执行：
+预编译版本发布在 [GitHub Releases](https://github.com/hangone/TempCloudTunnel/releases)。Release 提供六个平台二进制，并附带 `SHA256SUMS.txt`、`LICENSE` 和 `THIRD_PARTY_NOTICES.md`：
+
+| 平台 | 文件名 |
+| --- | --- |
+| macOS Apple Silicon | `tct_darwin_arm64` |
+| macOS Intel | `tct_darwin_amd64` |
+| Linux x86_64 | `tct_linux_amd64` |
+| Linux ARM64 | `tct_linux_arm64` |
+| Windows x86_64 | `tct_windows_amd64.exe` |
+| Windows ARM64 | `tct_windows_arm64.exe` |
+
+下载对应平台的二进制和 `SHA256SUMS.txt`，先校验文件：
+
+```bash
+shasum -a 256 -c SHA256SUMS.txt --ignore-missing
+```
+
+Linux 上用 `sha256sum -c SHA256SUMS.txt --ignore-missing`。Windows 上用 PowerShell 对照 `SHA256SUMS.txt` 校验：
+
+```powershell
+$entries = Get-Content .\SHA256SUMS.txt | ForEach-Object { $hash, $name = $_ -split '\s+', 2; [pscustomobject]@{ Hash = $hash.ToLower(); Name = $name } }
+$entry = $entries | Where-Object Name -eq 'tct_windows_amd64.exe'
+if ((Get-FileHash .\tct_windows_amd64.exe -Algorithm SHA256).Hash.ToLower() -ne $entry.Hash) { throw 'SHA256 校验失败' }
+```
+
+校验通过后安装。macOS：
 
 ```bash
 chmod +x tct_darwin_arm64
@@ -56,26 +83,19 @@ sudo mv tct_darwin_arm64 /usr/local/bin/tct
 tct --help
 ```
 
-Release 提供四个二进制：
-
-| 平台 | 文件名 |
-| --- | --- |
-| macOS Apple Silicon | `tct_darwin_arm64` |
-| macOS Intel | `tct_darwin_amd64` |
-| Linux x86_64 | `tct_linux_amd64` |
-| Linux ARM64 | `tct_linux_arm64` |
-
-每个文件附带同名 `.sha256`，下载后先校验：
+Linux：
 
 ```bash
-shasum -a 256 -c tct_darwin_arm64.sha256
+chmod +x tct_linux_amd64
+sudo mv tct_linux_amd64 /usr/local/bin/tct
+tct --help
 ```
 
-Linux 上用 `sha256sum -c tct_linux_amd64.sha256`。Release 资产同时附带 `LICENSE` 和 `THIRD_PARTY_NOTICES.md`。
+Windows 上直接运行下载的 `.exe` 文件，也可以改名为 `tct.exe` 后放入 `PATH` 目录。PowerShell、cmd 和 Windows Terminal 均可运行。
 
-macOS 会给下载的二进制加上 quarantine 属性，首次运行被 Gatekeeper 拦截时执行 `xattr -d com.apple.quarantine /usr/local/bin/tct`。Linux 直接运行上面的 `chmod` 和 `mv`。
+macOS 首次运行被 Gatekeeper 拦截时执行 `xattr -d com.apple.quarantine /usr/local/bin/tct`。
 
-`tct` 本体支持 macOS 和 Linux，Release 只发布这两个平台的二进制。代码用 Unix 系统调用实现进程组、终端窗口尺寸和状态锁，`GOOS=windows` 编译失败。Windows 上先装 WSL，在 WSL 里安装并运行 `tct`，Windows 侧的 MCP 客户端通过 stdio 启动 WSL 里的 `tct mcp`。
+`tct` 支持 macOS、Linux 和 Windows，Release 覆盖三个系统的 amd64 和 arm64 架构。Windows 构建使用原生进程管理、终端交互和 MCP stdio 实现。
 
 ## 从零上手
 
@@ -118,7 +138,7 @@ tct quickstart --yes
 tct init
 ```
 
-`init` 交互式读取 SecretId 和 SecretKey，调用 `DescribeRegions` 验证凭据。未设置 `XDG_CONFIG_HOME` 时写入 `~/.config/tct/credentials.json` 和 `~/.config/tct/config.json`；设置 `XDG_CONFIG_HOME` 时写入 `$XDG_CONFIG_HOME/tct/credentials.json` 和 `$XDG_CONFIG_HOME/tct/config.json`。两个文件的权限都是 `0600`。配置文件缺失时创建默认配置并返回 `config_created=true`；配置文件已存在且未传 `--force` 时保留原文件并返回 `config_created=false`；凭据文件已存在且未传 `--force` 时返回 `CREDENTIAL_FILE_EXISTS`。使用临时凭据时追加 `Token`，`init` 通过 `--token` 接收，JSON 文件通过 `Token` 字段保存。
+`init` 交互式读取 SecretId 和 SecretKey，调用 `DescribeRegions` 验证凭据。未设置 `XDG_CONFIG_HOME` 时写入 `~/.config/tct/credentials.json` 和 `~/.config/tct/config.json`；设置 `XDG_CONFIG_HOME` 时写入 `$XDG_CONFIG_HOME/tct/credentials.json` 和 `$XDG_CONFIG_HOME/tct/config.json`。macOS 和 Linux 上两个文件的权限都是 `0600`，Windows 上文件继承目录 ACL。配置文件缺失时创建默认配置并返回 `config_created=true`；配置文件已存在且未传 `--force` 时保留原文件并返回 `config_created=false`；凭据文件已存在且未传 `--force` 时返回 `CREDENTIAL_FILE_EXISTS`。使用临时凭据时追加 `Token`，`init` 通过 `--token` 接收，JSON 文件通过 `Token` 字段保存。
 
 非交互环境使用参数：
 
@@ -202,7 +222,7 @@ tct down
 
 监听端口只实现 SOCKS5。把变量改成 `http://127.0.0.1:1080` 之后，客户端会发 HTTP `CONNECT`，代理直接断开，curl 返回退出码 56。保持 `socks5h://` 前缀即可。
 
-代理只支持 TCP CONNECT，并发连接上限默认 128，连接空闲 10 分钟后关闭，关闭时保留双向半关闭语义。Linux 上代理通过 `SO_PEERCRED` 校验本地 TCP 对端 UID，只接受与当前进程同一用户的连接。macOS 内核对 TCP 套接字不提供对端凭证，代理跳过 UID 校验，依靠仅监听回环地址限制访问范围。
+代理只支持 TCP CONNECT，并发连接上限默认 128，连接空闲 10 分钟后关闭，关闭时保留双向半关闭语义。Linux 上代理通过 `SO_PEERCRED` 校验本地 TCP 对端 UID，只接受与当前进程同一用户的连接。macOS 和 Windows 内核对 TCP 套接字不提供对端凭证，代理跳过 UID 校验，依靠仅监听回环地址限制访问范围。
 
 `eval "$(tct env --shell sh)"` 会给当前 shell 注入全部变量，curl、git、npm 随后都走代理。验证出口：
 
@@ -477,7 +497,7 @@ tct status --output json
 
 配置文件必须是普通文件。路径指向符号链接、目录或特殊文件时，读取配置返回 `CONFIG_FILE_NOT_REGULAR`。
 
-配置目录权限必须是 `0700`，配置文件权限必须是 `0600`。已有目录权限宽于 `0700` 时，读取和保存配置返回 `CONFIG_DIRECTORY_PERMISSIONS`；配置文件权限宽于 `0600` 时返回 `CONFIG_FILE_PERMISSIONS`。
+macOS 和 Linux 上，配置目录权限必须是 `0700`，配置文件权限必须是 `0600`。已有目录权限宽于 `0700` 时，读取和保存配置返回 `CONFIG_DIRECTORY_PERMISSIONS`；配置文件权限宽于 `0600` 时返回 `CONFIG_FILE_PERMISSIONS`。Windows 上跳过 POSIX 权限位检查，文件继承目录 ACL。
 
 ## 凭据
 
@@ -503,7 +523,7 @@ JSON 文件格式：
 
 `Token` 是可选字段，保存临时凭据的会话令牌。不使用时省略。
 
-凭据文件权限必须是 `0600`，所在目录权限必须是 `0700`。加载凭据时文件权限过宽返回 `CREDENTIAL_FILE_PERMISSIONS`，目录权限过宽返回 `CREDENTIAL_DIR_PERMISSIONS`；`tct init` 写入凭据时已有目录权限过宽返回 `CREDENTIAL_DIR_PERMISSIONS_FAILED`。
+macOS 和 Linux 上，凭据文件权限必须是 `0600`，所在目录权限必须是 `0700`。加载凭据时文件权限过宽返回 `CREDENTIAL_FILE_PERMISSIONS`，目录权限过宽返回 `CREDENTIAL_DIR_PERMISSIONS`；`tct init` 写入凭据时已有目录权限过宽返回 `CREDENTIAL_DIR_PERMISSIONS_FAILED`。Windows 上跳过 POSIX 权限位检查，文件继承目录 ACL。
 
 需要的 API 权限：
 
@@ -756,7 +776,7 @@ Agent 需要结构化补全内容时使用 `tct completion zsh --json`，返回 
 
 ## 实例生命周期
 
-状态目录默认位于 `~/.local/state/tct`；设置 `XDG_STATE_HOME` 时位于 `$XDG_STATE_HOME/tct`，也可用 `--state-dir` 或 `TCT_STATE_DIR` 指定。目录权限必须是 `0700`，状态文件权限必须是 `0600`。新建目录权限为 `0700`；已有目录权限过宽时，写状态的命令直接返回 `STATE_DIR_PERMISSIONS_FAILED`，`tct doctor` 同时报告失败并提示运行 `chmod 700`。主要文件如下：
+状态目录默认位于 `~/.local/state/tct`；设置 `XDG_STATE_HOME` 时位于 `$XDG_STATE_HOME/tct`，也可用 `--state-dir` 或 `TCT_STATE_DIR` 指定。macOS 和 Linux 上，目录权限必须是 `0700`，状态文件权限必须是 `0600`。新建目录权限为 `0700`；已有目录权限过宽时，写状态的命令直接返回 `STATE_DIR_PERMISSIONS_FAILED`，`tct doctor` 同时报告失败并提示运行 `chmod 700`。Windows 上跳过 POSIX 权限位检查，文件继承目录 ACL。主要文件如下：
 
 | 文件 | 用途 |
 | --- | --- |

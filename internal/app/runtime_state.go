@@ -3,10 +3,8 @@ package app
 import (
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io/fs"
 	"os"
-	"strconv"
 	"strings"
 	"sync"
 )
@@ -88,15 +86,7 @@ func inspectProxy(path string) (proxyState, error) {
 }
 
 func processExists(pid int) bool {
-	if pid <= 0 {
-		return false
-	}
-	process, err := os.FindProcess(pid)
-	if err != nil {
-		return false
-	}
-	err = process.Signal(os.Signal(syscallSignalZero))
-	return err == nil || errors.Is(err, os.ErrPermission)
+	return processAlive(pid)
 }
 
 func verifyProxyProcess(pid int, runID string) (bool, error) {
@@ -105,7 +95,10 @@ func verifyProxyProcess(pid int, runID string) (bool, error) {
 	}
 	commandLine, err := readProcessCommandLine(pid)
 	if err != nil {
-		return false, nil
+		if !processExists(pid) {
+			return false, nil
+		}
+		return false, fail("PROXY_PID_UNVERIFIED", "无法读取代理进程命令行：%v", err)
 	}
 	return strings.Contains(commandLine, "__proxy") && strings.Contains(commandLine, runID), nil
 }
@@ -119,24 +112,4 @@ func (writer *proxyStatusWriter) save(state proxyState) error {
 	writer.mu.Lock()
 	defer writer.mu.Unlock()
 	return saveRunningProxyState(writer.path, state)
-}
-
-func readProcessCommandLine(pid int) (string, error) {
-	path := fmt.Sprintf("/proc/%d/cmdline", pid)
-	content, readErr := os.ReadFile(path)
-	if readErr == nil {
-		return strings.ReplaceAll(string(content), "\x00", " "), nil
-	}
-	if errors.Is(readErr, fs.ErrNotExist) || errors.Is(readErr, fs.ErrPermission) {
-		return readProcessCommandLinePS(pid)
-	}
-	return "", readErr
-}
-
-func readProcessCommandLinePS(pid int) (string, error) {
-	command, err := runCommand("ps", "-p", strconv.Itoa(pid), "-o", "command=")
-	if err != nil {
-		return "", err
-	}
-	return strings.TrimSpace(command), nil
 }

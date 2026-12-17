@@ -50,7 +50,7 @@ tct --version
 tct doctor
 ```
 
-Agent 运行 `tct doctor --json`，读取 `data.ready`。`doctor` 失败时先运行 `tct init` 写入凭据，再检查配置目录、凭据目录和状态目录的权限是否为 `0700`，配置文件、凭据文件和状态文件权限是否为 `0600`。已有目录权限过宽时，配置读写返回 `CONFIG_DIRECTORY_PERMISSIONS`，`init` 写凭据返回 `CREDENTIAL_DIR_PERMISSIONS_FAILED`，加载凭据返回 `CREDENTIAL_DIR_PERMISSIONS`，状态写操作返回 `STATE_DIR_PERMISSIONS_FAILED`，命令直接拒绝。
+Agent 运行 `tct doctor --json`，读取 `data.ready`。`doctor` 失败时先运行 `tct init` 写入凭据。macOS 和 Linux 上，再检查配置目录、凭据目录和状态目录的权限是否为 `0700`，配置文件、凭据文件和状态文件权限是否为 `0600`。已有目录权限过宽时，配置读写返回 `CONFIG_DIRECTORY_PERMISSIONS`，`init` 写凭据返回 `CREDENTIAL_DIR_PERMISSIONS_FAILED`，加载凭据返回 `CREDENTIAL_DIR_PERMISSIONS`，状态写操作返回 `STATE_DIR_PERMISSIONS_FAILED`，命令直接拒绝。Windows 上跳过 POSIX 权限位检查，文件继承目录 ACL。
 
 `doctor` 依次检查 `go`、`platform`、`config_dir`、`config_file`、`state_dir`、`credentials`、`cloud_client`，凭据可用且未传 `--offline` 时检查 `credentials_online`，随后检查 `proxy_status`、`default_port`。`config_file` 缺失时使用默认配置并写入 `warning`。`credentials_online` 的非凭据类错误同时写入 `error` 和 `warning` 并保持 `ok=true`，`proxy_status` 为 `stopped` 或 `starting` 时写入 `warning`；提醒项不改变 `ready`，只有 `ok=false` 的检查项令 `ready=false`。
 
@@ -277,7 +277,7 @@ curl --socks5-hostname 127.0.0.1:1080 https://api.ipify.org
 
 代理变量固定使用 `socks5h://`。改成 `http://127.0.0.1:1080` 后客户端会发 HTTP CONNECT，本地监听直接断开连接。
 
-监听地址只接受回环地址，SOCKS5 只支持 TCP CONNECT，默认最多 128 个并发连接，连接空闲 10 分钟后关闭；单方向半关闭时保留另一方向继续传输，直到另一端结束或空闲超时。Linux 上校验 TCP 对端 UID 与当前进程一致，拒绝其他 UID 的连接；macOS 内核对 TCP 不提供对端凭证，依赖回环监听隔离；非 TCP 连接放行。
+监听地址只接受回环地址，SOCKS5 只支持 TCP CONNECT，默认最多 128 个并发连接，连接空闲 10 分钟后关闭；单方向半关闭时保留另一方向继续传输，直到另一端结束或空闲超时。Linux 上校验 TCP 对端 UID 与当前进程一致，拒绝其他 UID 的连接；macOS 和 Windows 内核对 TCP 不提供对端凭证，依赖回环监听隔离；非 TCP 连接放行。
 
 ### 7. 执行远程命令
 
@@ -413,6 +413,8 @@ tct guide troubleshooting
 `up` 响应里的 `data.expires_at` 是计费停止时间。`data.watchdog.enabled` 为 `false` 时本机不会自动清理，需要在任务结束时手动执行 `tct down`。
 
 ## 常见错误与恢复动作
+
+权限类恢复动作适用于 macOS 和 Linux；Windows 上文件继承目录 ACL。
 
 | 错误码 | 原因 | 恢复动作 |
 | --- | --- | --- |

@@ -400,7 +400,7 @@ test -n "$TENCENTCLOUD_SECRET_ID" && echo "TENCENTCLOUD_SECRET_ID 已设置"
 
 - 客户端找不到 `tct`：改用绝对路径。
 - 凭据缺失：MCP 进程不读取交互式 shell 的别名和未导出的变量。用 `tct init` 写入文件，或在客户端配置的 `env` 里设置 `TENCENTCLOUD_SECRET_ID`、`TENCENTCLOUD_SECRET_KEY` 和临时凭据需要的 `TENCENTCLOUD_SESSION_TOKEN`。
-- 配置目录、凭据目录或状态目录权限错误：运行 `chmod 700` 修正对应目录；配置文件或凭据文件权限错误：运行 `chmod 600` 修正对应文件。
+- macOS 和 Linux 上，配置目录、凭据目录或状态目录权限错误时运行 `chmod 700` 修正对应目录，配置文件或凭据文件权限错误时运行 `chmod 600` 修正对应文件。Windows 上文件继承目录 ACL。
 - 端口被占用：调用 `up` 或 `restart` 时显式传 `listen_port`，或把 `config.json` 的 `listen_port` 改成空闲端口。已创建的实例可以直接调用 `restart` 换端口，再调用 `status`。
 - 服务无响应：检查客户端是否把 stderr 当协议输出，`tct mcp` 只往 stdout 写协议消息。
 
@@ -424,6 +424,6 @@ tct mcp --print-config codex --json
 
 - MCP 进程继承启动它的用户凭据，能力等于该用户直接运行 `tct`。
 - 工具可以创建和销毁云资源，客户端应限制可调用的工具集合。
-- SOCKS5 只监听回环地址，其他机器无法直接使用。代理只支持 TCP CONNECT，默认最多 128 个并发连接，连接空闲 10 分钟后关闭。Linux 上代理校验本地 TCP 对端 UID 与当前用户一致；macOS 内核对 TCP 套接字不提供对端凭证，依靠回环绑定限制访问范围。
-- 状态文件含实例密码，权限 `0600`，不要通过资源接口外传。
+- SOCKS5 只监听回环地址，其他机器无法直接使用。代理只支持 TCP CONNECT，默认最多 128 个并发连接，连接空闲 10 分钟后关闭。Linux 上代理校验本地 TCP 对端 UID 与当前用户一致；macOS 和 Windows 内核对 TCP 套接字不提供对端凭证，依靠回环绑定限制访问范围。
+- 状态文件含实例密码，macOS 和 Linux 上权限为 `0600`，Windows 上继承目录 ACL，不要通过资源接口外传。
 - 在 Agent 侧强制 `ttl` 和结束时的 `down`。`up` 不传 `ttl` 时实例不会自动过期。

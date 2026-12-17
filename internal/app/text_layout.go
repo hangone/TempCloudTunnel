@@ -6,15 +6,13 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
-
-	"golang.org/x/term"
 )
 
 func newTextOutput(writer io.Writer, command, mode string) textOutput {
 	out := textOutput{writer: writer, command: command}
 	out.color = terminalColorEnabled(writer, mode)
 	if file, ok := writer.(*os.File); ok && writerIsTerminal(file) {
-		width, _, err := term.GetSize(int(file.Fd()))
+		width, _, err := terminalSize(int(file.Fd()))
 		if err != nil || width < 1 {
 			width = 80
 		}

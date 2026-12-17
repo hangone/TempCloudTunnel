@@ -24,12 +24,16 @@ func Path(explicit string) (string, error) {
 			candidate = filepath.Join(home, ".config", "tct", "config.json")
 		}
 	}
-	if candidate == "~" || strings.HasPrefix(candidate, "~/") {
+	if candidate == "~" || strings.HasPrefix(candidate, "~/") || strings.HasPrefix(candidate, `~\`) {
 		home, err := os.UserHomeDir()
 		if err != nil {
 			return "", newError("CONFIG_PATH_UNAVAILABLE", fmt.Sprintf("无法展开 %s 中的用户主目录：%v", candidate, err), err)
 		}
-		candidate = filepath.Join(home, strings.TrimPrefix(candidate, "~"))
+		if candidate == "~" {
+			candidate = home
+		} else {
+			candidate = filepath.Join(home, candidate[2:])
+		}
 	}
 	absolute, err := filepath.Abs(candidate)
 	if err != nil {

@@ -9,7 +9,6 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
-	"syscall"
 	"testing"
 
 	"github.com/hangone/TempCloudTunnel/internal/cloud"
@@ -127,7 +126,7 @@ func TestDoctorCredentialCheckFailsForInvalidFiles(t *testing.T) {
 					t.Skip("Windows 不支持命名管道")
 				}
 				path := filepath.Join(directory, "creds.fifo")
-				if err := syscall.Mkfifo(path, 0o600); err != nil {
+				if err := makeFIFO(path); err != nil {
 					t.Skipf("无法创建 FIFO：%v", err)
 				}
 				return path

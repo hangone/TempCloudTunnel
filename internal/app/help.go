@@ -6,8 +6,6 @@ import (
 	"os"
 	"strconv"
 	"strings"
-
-	"golang.org/x/term"
 )
 
 type helpPage struct {
@@ -18,7 +16,7 @@ type helpPage struct {
 func newHelpPage(writer io.Writer) helpPage {
 	width, _ := strconv.Atoi(os.Getenv("COLUMNS"))
 	if file, ok := writer.(*os.File); ok {
-		if columns, _, err := term.GetSize(int(file.Fd())); err == nil && columns > 0 {
+		if columns, _, err := terminalSize(int(file.Fd())); err == nil && columns > 0 {
 			width = columns
 		}
 	}

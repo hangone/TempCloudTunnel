@@ -12,7 +12,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 	"unicode"
 
@@ -359,11 +358,11 @@ func tunnelFailureReply(err error) byte {
 		var syscallErr *os.SyscallError
 		if errors.As(operationErr.Err, &syscallErr) {
 			switch {
-			case errors.Is(syscallErr.Err, syscall.ECONNREFUSED):
+			case isConnectionRefused(syscallErr.Err):
 				return 5
-			case errors.Is(syscallErr.Err, syscall.ENETUNREACH):
+			case isNetworkUnreachable(syscallErr.Err):
 				return 3
-			case errors.Is(syscallErr.Err, syscall.EHOSTUNREACH):
+			case isHostUnreachable(syscallErr.Err):
 				return 4
 			}
 		}

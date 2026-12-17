@@ -118,11 +118,11 @@ go install github.com/hangone/TempCloudTunnel/cmd/tct@latest
 tct --version
 ```
 
-输出类似 `tct 0.3.0`。版本号不同不影响后续步骤。
+输出类似 `tct 0.3.1`。版本号不同不影响后续步骤。
 
 版本别名 `tct version` 和 `tct -version` 输出相同的版本行。
 
-需要 Go 1.26 或更高版本。预编译版本放在 [GitHub Releases](https://github.com/hangone/TempCloudTunnel/releases)，提供 macOS 和 Linux 二进制。`tct` 本体支持 macOS 和 Linux。Windows 用户先装 WSL，在 WSL 里运行 `tct`，Windows 侧的 MCP 客户端通过 stdio 启动 WSL 里的 `tct mcp`。
+需要 Go 1.26 或更高版本。预编译版本放在 [GitHub Releases](https://github.com/hangone/TempCloudTunnel/releases)，提供 macOS、Linux 和 Windows 的 amd64 与 arm64 二进制，并附带 `SHA256SUMS.txt`。Windows 上直接运行 `tct_windows_amd64.exe`，或改名为 `tct.exe` 后加入 `PATH`。
 
 ## 2. 准备腾讯云账号
 
@@ -177,7 +177,7 @@ tct init
 - `$XDG_CONFIG_HOME/tct/credentials.json`，权限 `0600`，保存 SecretId、SecretKey 和可选的 Token。
 - `$XDG_CONFIG_HOME/tct/config.json`，权限 `0600`，保存默认参数。
 
-未设置 `XDG_CONFIG_HOME` 时写入 `~/.config/tct/credentials.json` 和 `~/.config/tct/config.json`。配置目录和凭据目录权限为 `0700`，两个文件权限为 `0600`。已有目录权限过宽时命令直接拒绝并返回对应错误码，运行 `chmod 700` 修正。
+未设置 `XDG_CONFIG_HOME` 时写入 `~/.config/tct/credentials.json` 和 `~/.config/tct/config.json`。macOS 和 Linux 上，配置目录和凭据目录权限为 `0700`，两个文件权限为 `0600`；已有目录权限过宽时命令直接拒绝并返回对应错误码，运行 `chmod 700` 修正。Windows 上跳过 POSIX 权限位检查，文件继承目录 ACL。
 
 成功后会提示下一步运行 `tct plan`。看到这句提示就说明配置完成。
 

@@ -121,6 +121,8 @@ Agent 的判断顺序：先看进程退出码，再看 `ok`，最后读 `error.c
 
 ## 3. 错误码
 
+凭据、配置和状态的权限错误码在 macOS 和 Linux 上返回；Windows 上跳过 POSIX 权限位检查，文件继承目录 ACL。
+
 ### 凭据与配置
 
 | 错误码 | 含义 | 处理方式 |
@@ -150,7 +152,7 @@ Agent 的判断顺序：先看进程退出码，再看 `ok`，最后读 `error.c
 | `CREDENTIAL_DIR_PERMISSIONS` | 凭据目录权限宽于 `0700`，加载凭据直接拒绝 | 运行 `chmod 700` 修正凭据目录 |
 | `CREDENTIAL_DIR_PERMISSIONS_FAILED` | `tct init` 写入凭据时已有凭据目录权限宽于 `0700`，或目录权限无法设置 | 运行 `chmod 700` 修正凭据目录后重试 |
 
-配置文件里 `region` 匹配 `^[a-z0-9]+(?:-[a-z0-9]+)*$`，空值允许；`name` 加 `TempCloudTunnel-` 前缀后最长 128 字节；`bandwidth_mbps` 取 1 到 200。配置目录和凭据目录权限必须为 `0700`，配置文件和凭据文件权限必须为 `0600`。
+配置文件里 `region` 匹配 `^[a-z0-9]+(?:-[a-z0-9]+)*$`，空值允许；`name` 加 `TempCloudTunnel-` 前缀后最长 128 字节；`bandwidth_mbps` 取 1 到 200。macOS 和 Linux 上，配置目录和凭据目录权限必须为 `0700`，配置文件和凭据文件权限必须为 `0600`。
 
 ### 地域与机型
 
@@ -287,7 +289,7 @@ tct commands --json
   "command": "commands",
   "data": {
     "name": "tct",
-    "version": "0.3.0",
+    "version": "0.3.1",
     "description": "腾讯云抢占式 CVM 低价 SOCKS5 代理工具",
     "global_flags": [
       {"name": "config", "value": "PATH", "default": "", "description": "配置文件路径"},

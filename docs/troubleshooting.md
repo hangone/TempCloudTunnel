@@ -252,7 +252,7 @@ tct up --ttl 1h
 
 `up` 和 `tct exec` 在 `--wait-timeout`（默认 `12m`）内每 3 秒重试 SSH 连接，每次重试写入 `proxy.log`。等待超时后实例保留，修复网络或端口后用 `tct restart` 重试。
 
-目录权限过宽时，配置读写返回 `CONFIG_DIRECTORY_PERMISSIONS`，`init` 写凭据返回 `CREDENTIAL_DIR_PERMISSIONS_FAILED`，加载凭据返回 `CREDENTIAL_DIR_PERMISSIONS`，状态写操作返回 `STATE_DIR_PERMISSIONS_FAILED`；运行 `chmod 700` 修正对应目录。
+macOS 和 Linux 上目录权限过宽时，配置读写返回 `CONFIG_DIRECTORY_PERMISSIONS`，`init` 写凭据返回 `CREDENTIAL_DIR_PERMISSIONS_FAILED`，加载凭据返回 `CREDENTIAL_DIR_PERMISSIONS`，状态写操作返回 `STATE_DIR_PERMISSIONS_FAILED`；运行 `chmod 700` 修正对应目录。Windows 上跳过 POSIX 权限位检查，文件继承目录 ACL。
 
 需要代理的 `tct check` 发现代理未运行时返回 `PROXY_NOT_RUNNING`，按提示运行 `tct up` 或 `tct restart`。
 

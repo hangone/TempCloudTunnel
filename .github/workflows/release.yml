@@ -32,12 +32,22 @@ jobs:
         include:
           - goos: darwin
             goarch: amd64
+            ext: ""
           - goos: darwin
             goarch: arm64
+            ext: ""
           - goos: linux
             goarch: amd64
+            ext: ""
           - goos: linux
             goarch: arm64
+            ext: ""
+          - goos: windows
+            goarch: amd64
+            ext: ".exe"
+          - goos: windows
+            goarch: arm64
+            ext: ".exe"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -48,22 +58,52 @@ jobs:
         env:
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
+          EXT: ${{ matrix.ext }}
           CGO_ENABLED: "0"
         run: |
           version="${GITHUB_REF_NAME#v}"
-          output="tct_${GOOS}_${GOARCH}"
+          output="tct_${GOOS}_${GOARCH}${EXT}"
           go build -trimpath -ldflags="-s -w -X github.com/hangone/TempCloudTunnel/internal/app.version=${version}" -o "${output}" ./cmd/tct
-          sha256sum "${output}" > "${output}.sha256"
       - uses: actions/upload-artifact@v4
         with:
           name: tct_${{ matrix.goos }}_${{ matrix.goarch }}
-          path: |
-            tct_${{ matrix.goos }}_${{ matrix.goarch }}
-            tct_${{ matrix.goos }}_${{ matrix.goarch }}.sha256
+          path: tct_${{ matrix.goos }}_${{ matrix.goarch }}${{ matrix.ext }}
           if-no-files-found: error
 
+  windows-smoke:
+    needs: verify
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Build
+        env:
+          RELEASE_VERSION: ${{ github.ref_name }}
+        run: |
+          $version = $env:RELEASE_VERSION -replace '^v', ''
+          go build -trimpath -ldflags="-s -w -X github.com/hangone/TempCloudTunnel/internal/app.version=${version}" -o tct.exe ./cmd/tct
+      - name: Smoke test
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ github.ref_name }}
+        run: |
+          $expected = "tct " + ($env:RELEASE_VERSION -replace '^v', '')
+          $version = ./tct.exe --version
+          if ($version -ne $expected) { throw "版本输出异常：$version，期望 $expected" }
+          ./tct.exe --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $commands = ./tct.exe commands --json | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or -not $commands.ok) { throw "commands --json 输出异常" }
+          ./tct.exe completion powershell | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
   publish:
-    needs: release
+    needs:
+      - release
+      - windows-smoke
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -73,8 +113,11 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - name: Verify checksums
-        run: cd dist && sha256sum -c *.sha256
+      - name: Generate and verify checksums
+        run: |
+          cd dist
+          sha256sum tct_* > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
       - name: Verify Linux binary version
         run: |
           chmod +x dist/tct_linux_amd64

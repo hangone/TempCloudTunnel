@@ -161,6 +161,9 @@ func Save(explicit string, cfg Config) error {
 }
 
 func syncDirectory(directory string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
 	handle, err := os.Open(directory)
 	if err != nil {
 		return err

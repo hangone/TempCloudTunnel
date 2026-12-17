@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/hangone/TempCloudTunnel/internal/cloud"
@@ -28,15 +27,21 @@ func startWatchdog(filePaths paths, expiresAt, credentialPath string) error {
 	}
 	credentialPath = resolveWatchdogCredentialPath(credentialPath)
 	existing := readWatchdogRecord(filePaths.WatchdogPID)
-	if existing.PID > 0 && verifyWatchdogProcess(existing, filePaths) {
-		if existing.ExpiresAt == expiresAt && existing.Credential == credentialPath {
-			return nil
+	if existing.PID > 0 {
+		verified, verifyErr := verifyWatchdogProcess(existing, filePaths)
+		if verifyErr != nil {
+			return verifyErr
 		}
-		if err := terminateWatchdog(filePaths); err != nil {
-			return err
+		if verified {
+			if existing.ExpiresAt == expiresAt && existing.Credential == credentialPath {
+				return nil
+			}
+			if err := terminateWatchdog(filePaths); err != nil {
+				return err
+			}
+		} else {
+			_ = removeIfExists(filePaths.WatchdogPID)
 		}
-	} else if existing.PID > 0 {
-		_ = removeIfExists(filePaths.WatchdogPID)
 	}
 	token, err := newRunID()
 	if err != nil {
@@ -63,7 +68,7 @@ func startWatchdog(filePaths paths, expiresAt, credentialPath string) error {
 	command.Stdout = nil
 	command.Stderr = nil
 	command.Dir = filePaths.StateDir
-	command.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	detachProcess(command)
 	if err := command.Start(); err != nil {
 		return err
 	}
@@ -213,7 +218,11 @@ func watchdogStatus(filePaths paths) map[string]any {
 		return map[string]any{"enabled": false}
 	}
 	record := readWatchdogRecord(filePaths.WatchdogPID)
-	if record.PID <= 0 || !verifyWatchdogProcess(record, filePaths) {
+	if record.PID <= 0 {
+		return map[string]any{"enabled": false, "expires_at": state.ExpiresAt}
+	}
+	verified, verifyErr := verifyWatchdogProcess(record, filePaths)
+	if verifyErr != nil || !verified {
 		return map[string]any{"enabled": false, "expires_at": state.ExpiresAt}
 	}
 	expiresAt := record.ExpiresAt
@@ -230,7 +239,7 @@ func watchdogStatus(filePaths paths) map[string]any {
 
 func readWatchdogRecord(path string) watchdogRecord {
 	info, statErr := os.Lstat(path)
-	if statErr != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 {
+	if statErr != nil || !info.Mode().IsRegular() || !privateFilePermissions(info.Mode()) {
 		return watchdogRecord{}
 	}
 	content, err := os.ReadFile(path)
@@ -256,44 +265,26 @@ func readWatchdogRecord(path string) watchdogRecord {
 	return record
 }
 
-func processAlive(pid int) bool {
-	if pid <= 0 {
-		return false
-	}
-	process, err := os.FindProcess(pid)
-	if err != nil {
-		return false
-	}
-	err = process.Signal(syscall.Signal(0))
-	if err == nil {
-		return true
-	}
-	if errors.Is(err, syscall.EPERM) {
-		return true
-	}
-	if errors.Is(err, syscall.ESRCH) || errors.Is(err, os.ErrProcessDone) {
-		return false
-	}
-	return false
-}
-
-func verifyWatchdogProcess(record watchdogRecord, filePaths paths) bool {
+func verifyWatchdogProcess(record watchdogRecord, filePaths paths) (bool, error) {
 	if record.PID <= 0 || !processAlive(record.PID) {
-		return false
+		return false, nil
 	}
 	commandLine, err := readProcessCommandLine(record.PID)
 	if err != nil {
-		return false
+		if !processAlive(record.PID) {
+			return false, nil
+		}
+		return false, err
 	}
 	if !strings.Contains(commandLine, "__watchdog") ||
 		!strings.Contains(commandLine, "--state-dir") ||
 		!strings.Contains(commandLine, filePaths.StateDir) {
-		return false
+		return false, nil
 	}
 	if record.Token != "" && !strings.Contains(commandLine, record.Token) {
-		return false
+		return false, nil
 	}
-	return true
+	return true, nil
 }
 
 func terminateWatchdog(filePaths paths) error {
@@ -304,14 +295,18 @@ func terminateWatchdog(filePaths paths) error {
 	if !processAlive(record.PID) {
 		return removeIfExists(filePaths.WatchdogPID)
 	}
-	if !verifyWatchdogProcess(record, filePaths) {
+	verified, verifyErr := verifyWatchdogProcess(record, filePaths)
+	if verifyErr != nil {
+		return verifyErr
+	}
+	if !verified {
 		return removeIfExists(filePaths.WatchdogPID)
 	}
 	process, err := os.FindProcess(record.PID)
 	if err != nil {
 		return err
 	}
-	if err := process.Signal(syscall.SIGTERM); err != nil && !errors.Is(err, os.ErrProcessDone) {
+	if err := terminateProcess(process); err != nil && !errors.Is(err, os.ErrProcessDone) {
 		return fmt.Errorf("无法停止 watchdog 进程 %d：%w", record.PID, err)
 	}
 	deadline := time.Now().Add(5 * time.Second)

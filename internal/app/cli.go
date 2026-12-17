@@ -14,9 +14,10 @@ import (
 	"golang.org/x/term"
 )
 
-var version = "0.3.0"
+var version = "0.3.1"
 
 func Run(args []string, stdout, stderr io.Writer) int {
+	configureTerminal()
 	if len(args) > 0 && args[0] == "__proxy" {
 		return runProxyDaemon(args[1:])
 	}

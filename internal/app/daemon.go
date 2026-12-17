@@ -160,7 +160,7 @@ func launchProxy(options launchOptions) (proxyState, error) {
 	command.Stdout = logHandle
 	command.Stderr = logHandle
 	command.Dir = options.Paths.StateDir
-	command.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	detachProcess(command)
 	_ = os.Remove(options.Paths.ProxyStatus)
 	if err := command.Start(); err != nil {
 		return proxyState{}, fail("PROXY_START_FAILED", "无法启动代理进程：%v", err)
@@ -224,7 +224,10 @@ func proxyFailure(loadErr error, filePaths paths, pid int, message string, state
 func stopProxy(path string) (bool, error) {
 	state, err := inspectProxy(path)
 	if err != nil {
-		_ = quarantineProxyState(path)
+		var appErr *Error
+		if !errors.As(err, &appErr) || appErr.Code != "PROXY_PID_UNVERIFIED" {
+			_ = quarantineProxyState(path)
+		}
 		return false, err
 	}
 	if state.State == "stale" || state.State == "stopped" || state.State == "failed" {
@@ -241,7 +244,10 @@ func stopProxy(path string) (bool, error) {
 		return false, failDetails("PROXY_PID_UNVERIFIED", "代理状态缺少可验证的进程号。", state)
 	}
 	verified, err := verifyProxyProcess(state.PID, state.RunID)
-	if err != nil || !verified {
+	if err != nil {
+		return false, err
+	}
+	if !verified {
 		state.State, state.RecordedPID, state.PID = "stale", state.PID, 0
 		_ = saveProxyState(path, state)
 		return false, failDetails("PROXY_PID_UNVERIFIED", "无法验证代理进程身份，未发送信号。", state)
@@ -250,12 +256,12 @@ func stopProxy(path string) (bool, error) {
 	if err != nil {
 		return false, nil
 	}
-	if err := process.Signal(syscall.SIGTERM); err != nil {
+	if err := terminateProcess(process); err != nil {
 		if errors.Is(err, os.ErrProcessDone) {
 			_ = removeIfExists(path)
 			return false, nil
 		}
-		return false, fail("PROXY_STOP_FAILED", "无法向代理进程发送 SIGTERM：%v", err)
+		return false, fail("PROXY_STOP_FAILED", "无法停止代理进程：%v", err)
 	}
 	deadline := time.Now().Add(proxyStopTimeout)
 	for time.Now().Before(deadline) {
@@ -430,7 +436,7 @@ func runProxyDaemon(args []string) int {
 			OnReady: func(address net.Addr) {
 				statusMu.Lock()
 				status.ListenPort = address.(*net.TCPAddr).Port
-				status.PGID, _ = syscall.Getpgid(os.Getpid())
+				status.PGID = currentProcessGroupID()
 				statusMu.Unlock()
 				writeStatus()
 				logger.Printf("SOCKS5 listening on %s", address.String())

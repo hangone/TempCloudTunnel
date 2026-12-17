@@ -6,8 +6,6 @@ import (
 	"os"
 	"strings"
 	"time"
-
-	"golang.org/x/term"
 )
 
 const (
@@ -22,7 +20,7 @@ const (
 type panelLine struct{ style, text string }
 
 func (panel *tuiPanel) resize() bool {
-	width, height, err := term.GetSize(panel.input)
+	width, height, err := terminalSize(panel.input)
 	if err != nil || width < 1 || height < 1 {
 		width, height = 80, 24
 	}

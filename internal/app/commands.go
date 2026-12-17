@@ -1907,7 +1907,7 @@ func (command *commandContext) doctor() (any, error) {
 	stateDirectory := command.Paths.StateDir
 	ensureErr := ensureStateDir(stateDirectory)
 	info, statErr := os.Stat(stateDirectory)
-	stateOK := ensureErr == nil && statErr == nil && info != nil && info.IsDir() && (info.Mode().Perm()&0o077) == 0
+	stateOK := ensureErr == nil && statErr == nil && info != nil && info.IsDir() && privateFilePermissions(info.Mode())
 	var stateError string
 	if ensureErr != nil {
 		stateError = ensureErr.Error()
@@ -1915,7 +1915,7 @@ func (command *commandContext) doctor() (any, error) {
 		stateError = statErr.Error()
 	} else if info == nil || !info.IsDir() {
 		stateError = "状态路径不是目录"
-	} else if info.Mode().Perm()&0o077 != 0 {
+	} else if !privateFilePermissions(info.Mode()) {
 		stateOK = false
 		stateError = fmt.Sprintf("状态目录权限是 %04o，需要 0700", info.Mode().Perm())
 	} else if probeErr := probeStateDirWritable(stateDirectory); probeErr != nil {

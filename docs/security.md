@@ -39,6 +39,8 @@
 
 ## 2. 文件权限
 
+以下权限要求和 `chmod` 命令适用于 macOS 和 Linux。Windows 上 `tct` 跳过 POSIX 权限位检查，文件继承所在目录的 ACL。
+
 `tct` 写入的文件：
 
 下表按未设置 `XDG_CONFIG_HOME` 和 `XDG_STATE_HOME` 时的默认位置列出；设置环境变量后，配置与凭据位于 `$XDG_CONFIG_HOME/tct/`，状态文件位于 `$XDG_STATE_HOME/tct/`。
@@ -76,13 +78,13 @@ chmod 600 ~/.local/state/tct/state.json ~/.local/state/tct/known_hosts \
 find ~/.local/state/tct -maxdepth 1 \( -name 'pending-run-*.json' -o -name 'security-group-*.json' \) -exec chmod 600 {} +
 ```
 
-`tct` 在读写配置、凭据和状态前校验目录权限。已有目录权限过宽时，命令直接拒绝并返回对应错误码：配置读写返回 `CONFIG_DIRECTORY_PERMISSIONS`，`init` 写凭据返回 `CREDENTIAL_DIR_PERMISSIONS_FAILED`，加载凭据返回 `CREDENTIAL_DIR_PERMISSIONS`，状态写操作返回 `STATE_DIR_PERMISSIONS_FAILED`。新建目录权限为 `0700`，配置文件、凭据文件和状态文件权限为 `0600`。`tct doctor` 同时把权限过宽或不可写的目录标为失败；权限过宽时 `state_dir` 检查项的 `error` 为「状态目录权限是 XXXX，需要 0700」，运行 `chmod 700` 修正。状态文件权限异常返回 `STATE_PERMISSIONS_INSECURE`。
+macOS 和 Linux 上，`tct` 在读写配置、凭据和状态前校验目录权限。已有目录权限过宽时，命令直接拒绝并返回对应错误码：配置读写返回 `CONFIG_DIRECTORY_PERMISSIONS`，`init` 写凭据返回 `CREDENTIAL_DIR_PERMISSIONS_FAILED`，加载凭据返回 `CREDENTIAL_DIR_PERMISSIONS`，状态写操作返回 `STATE_DIR_PERMISSIONS_FAILED`。新建目录权限为 `0700`，配置文件、凭据文件和状态文件权限为 `0600`。`tct doctor` 同时把权限过宽或不可写的目录标为失败；权限过宽时 `state_dir` 检查项的 `error` 为「状态目录权限是 XXXX，需要 0700」，运行 `chmod 700` 修正。状态文件权限异常返回 `STATE_PERMISSIONS_INSECURE`。
 
 读取配置文件和凭据文件时要求路径是普通文件。符号链接、目录和特殊文件都会被拒绝：配置路径返回 `CONFIG_FILE_NOT_REGULAR`，凭据路径返回 `CREDENTIAL_FILE_NOT_REGULAR`。
 
 临时凭据的 Token 通过 `--token` 写入 `credentials.json` 的 `Token` 字段，也可以通过 `TENCENTCLOUD_SESSION_TOKEN` 或 `TENCENTCLOUD_TOKEN` 环境变量提供。Token 和 SecretKey 按相同规则保护，不写入日志、终端输出和提交记录。
 
-状态文件里的实例密码只用于 SSH 连接。`tct status`、`tct list`、`tct doctor` 和 `tct tui` 的终端输出不展示密码，`tct tui --json` 返回的面板快照同样不含密码。状态文件继续保存在 `0600` 权限下，读取密码需要直接访问该文件。
+状态文件里的实例密码只用于 SSH 连接。`tct status`、`tct list`、`tct doctor` 和 `tct tui` 的终端输出不展示密码，`tct tui --json` 返回的面板快照同样不含密码。macOS 和 Linux 上状态文件保存在 `0600` 权限下，Windows 上继承目录 ACL；读取密码需要直接访问该文件。
 
 ## 3. known_hosts
 
@@ -130,7 +132,7 @@ macOS 上未传 `--ssh-bind-address` 时，`tct` 自动从 `en0`、`en1` 通过 
 
 同一台机器上的其他用户可以读取你的进程命令行和部分环境变量。
 
-Linux 上代理校验每个 TCP 连接的对端 UID 与当前进程一致，拒绝其他 UID 的连接。macOS 内核对 TCP 套接字不提供对端凭证，代理依赖回环监听隔离本机其他用户；非 TCP 连接放行。
+Linux 上代理校验每个 TCP 连接的对端 UID 与当前进程一致，拒绝其他 UID 的连接。macOS 和 Windows 内核对 TCP 套接字不提供对端凭证，代理依赖回环监听隔离本机其他用户；非 TCP 连接放行。
 
 降低风险的做法：
 
@@ -233,7 +235,7 @@ tct down
 ## 12. 安全检查清单
 
 - 子账号只绑定最小权限策略。
-- 配置目录、凭据目录和状态目录权限 `0700`，配置文件、凭据文件和状态文件权限 `0600`；已有过宽目录先执行 `chmod 700`。
+- macOS 和 Linux 上，配置目录、凭据目录和状态目录权限 `0700`，配置文件、凭据文件和状态文件权限 `0600`；已有过宽目录先执行 `chmod 700`。Windows 上文件继承目录 ACL。
 - 代理监听 `127.0.0.1`。
 - 每次 `up` 都显式传 `--ttl`。不传 `--ttl` 的实例不会自动过期。
 - 任务结束执行 `down`。
